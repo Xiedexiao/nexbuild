@@ -1,0 +1,112 @@
+name: nexbuild-ha-registry
+
+# OPTIONAL private image registry for the cluster (README §8-4, §12-4).
+#
+# What it is for — and what it is NOT:
+#   - NOT a high-availability component. Nothing breaks when this host is down: deploys keep
+#     building locally, pulls fail soft (the deployer logs a warning and falls back to fetching the
+#     artifact from the object store and rebuilding — see platform-deployer/src/docker/registry.ts).
+#   - It is a RECOVERY ACCELERATOR and a distribution point:
+#       * with NB_REGISTRY_URL set on every node's deployer, each built image (base runtime +
+#         every release nexbuild-app/{slug}:r{seq}) is pushed here best-effort, and a node that
+#         lacks an image pulls it before rebuilding — replacing a dead node becomes "redeploy,
+#         which pulls" instead of "redeploy, which rebuilds every release from artifacts";
+#       * platform images (api/worker/deployer/lb) can be built ONCE, pushed here, and pulled by
+#         every host by pointing API_IMAGE/WORKER_IMAGE/DEPLOYER_IMAGE/LB_IMAGE at
+#         `<this registry>/nexbuild-ha-api:1` etc. — no repo checkout + outbound HTTPS on every node.
+#   - If your organisation already runs Harbor/ACR/ECR/GitLab registry, use that instead and delete
+#     this file; only NB_REGISTRY_URL/USERNAME/PASSWORD matter to the platform.
+#
+# Host placement: any host every node can reach (the control-plane host is fine for small clusters;
+# a dedicated small host is better — image blobs are disk-heavy). One instance, no clustering:
+# registry:2 stores blobs under ${NB_DATA_ROOT}/registry, so "HA for the registry" = host HA +
+# backups of that directory, not a second registry.
+#
+# Bootstrap (once, before the first `up -d`):
+#   1. Create the password file — registry:2's htpasswd auth ONLY accepts bcrypt hashes:
+#        mkdir -p deploy/ha/registry-auth
+#        docker run --rm --entrypoint htpasswd httpd:2.4 -Bbn <user> <password> \
+#          > deploy/ha/registry-auth/htpasswd
+#      (or set NB_REGISTRY_AUTH_FILE to an absolute path elsewhere; keep it out of git — it is a
+#      password file. The repo's .gitignore does NOT cover it by default.)
+#   2. Tell every Docker daemon that will push/pull over plain HTTP to trust this endpoint:
+#        /etc/docker/daemon.json  ->  {"insecure-registries": ["<registry-host>:5000"]}
+#        then restart docker. TLS alternative below — with a real certificate no daemon config
+#        is needed.
+#   3. Set in every host's deploy/ha/.env:
+#        NB_REGISTRY_URL=<registry-host>:5000        NB_REGISTRY_USERNAME=<user>
+#        NB_REGISTRY_PASSWORD=<password>
+#
+# TLS (optional, recommended outside a trusted LAN): mount a cert/key and set
+#   REGISTRY_HTTP_TLS_CERTIFICATE=/certs/tls.crt  REGISTRY_HTTP_TLS_KEY=/certs/tls.key
+# via a compose override, plus the certificate into every daemon's trust store (or use a cert from
+# your internal CA). Self-signed works too but then every daemon needs the CA installed — at that
+# point plain HTTP + firewall + strong passwords is not meaningfully worse, which is why the default
+# here is HTTP bound to a private address.
+#
+# Garbage collection (blobs of deleted tags accumulate; run monthly or when disk warns):
+#   docker compose -f deploy/ha/docker-compose.registry.yml exec registry \
+#     registry garbage-collect /etc/docker/registry/config.yml
+# Delete is enabled (REGISTRY_STORAGE_DELETE_ENABLED) so `docker image rm` + registry v2 DELETE API
+# actually free space after GC; without it deletes 405 and blobs live forever.
+
+# json-file log rotation for every service (20 MB x 3 files), identical to the other stacks.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+networks:
+  registry:
+    name: nexbuild_ha_registry
+    driver: bridge
+    ipam:
+      config:
+        # 172.31.246.0/24: the /24 after the single-host stack's 240/241/242 and the node/data
+        # stacks' 244/245, so every stack in this project can coexist on one host without overlap.
+        - subnet: ${NB_REGISTRY_SUBNET:-172.31.246.0/24}
+
+services:
+  registry:
+    image: registry:2
+    environment:
+      # htpasswd file auth (bootstrap step 1). There is deliberately no token server here: the
+      # platform's own pull/push paths send basic auth (X-Registry-Auth -> the daemon does basic
+      # auth against this realm), which is all a single-tenant cluster registry needs.
+      REGISTRY_AUTH: htpasswd
+      REGISTRY_AUTH_HTPASSWD_REALM: nexbuild-registry
+      REGISTRY_AUTH_HTPASSWD_PATH: /auth/htpasswd
+      # See the GC note in the header: deletes must be enabled for garbage-collect to reclaim.
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+      # Blob/storage limits: none by default. If disk is shared with something else, cap it with
+      # REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY (unchanged: /var/lib/registry) + host-level quota.
+    volumes:
+      # Image blobs. This directory IS the registry — back it up like any other state, and note it
+      # grows with every pushed release image until GC runs.
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/registry:/var/lib/registry
+      - ${NB_REGISTRY_AUTH_FILE:-./registry-auth/htpasswd}:/auth/htpasswd:ro
+    ports:
+      # Private address by default, same posture as the deployer's 8090 and the node api's 8081:
+      # this endpoint serves credentials-gated image pulls, and over plain HTTP the credentials are
+      # base64-on-the-wire. Bind it to the private NIC and firewall 5000 to exactly the platform
+      # hosts. 127.0.0.1 default means "nothing outside this host can use it" — set
+      # NB_REGISTRY_BIND_IP deliberately.
+      - "${NB_REGISTRY_BIND_IP:-127.0.0.1}:${NB_REGISTRY_HOST_PORT:-5000}:5000"
+    networks: [registry]
+    healthcheck:
+      # / hits the registry's base route (200 with empty body on registry:2); auth is not required
+      # for it, so this stays a pure liveness probe.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5000/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: ${REGISTRY_CPUS:-1}
+          # registry:2 is I/O-bound; memory mostly matters for large layer uploads (chunk buffers).
+          memory: ${REGISTRY_MEMORY:-1g}
+    logging: *default-logging
+    restart: unless-stopped

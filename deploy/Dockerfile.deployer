@@ -1,0 +1,59 @@
+# NexBuild deployer image (packages/platform-deployer) — the deployment manager that owns every
+# Docker interaction of the platform (specs/zhida/20-deployment.md §2).
+#
+# Build context is the repo root:
+#   docker build -f deploy/Dockerfile.deployer -t nexbuild-deployer .
+# deploy/docker-compose.yml sets context: .. / dockerfile: deploy/Dockerfile.deployer.
+#
+# Differences from Dockerfile.api / Dockerfile.worker:
+#   - the pi chain is NOT built: the deployer never spawns the engine, so the build only needs the
+#     frozen contracts (@nexbuild/platform-shared) and its own sources;
+#   - the runtime stage is genuinely minimal: node_modules + the two platform packages + the base
+#     app-runtime image sources (single source of truth with deploy/app-runtime.Dockerfile);
+#   - the Docker socket is mounted at runtime (compose), never baked in.
+
+FROM node:24-bookworm-slim AS build
+WORKDIR /app
+
+# --chown: repo files may be mode 600 on the host; the runtime stage copies them as `node`.
+COPY --chown=node:node . .
+
+# NODE_ENV must NOT be set before npm ci: npm omits devDependencies when NODE_ENV=production, and the
+# build needs them (tsgo). Set for runtime below.
+# --registry (CN mirror, build time only): per-command flag, cannot leak into the runtime stage;
+# npm 11's default replace-registry-host=npmjs rewrites lockfile `resolved` URLs pointing at
+# registry.npmjs.org to this path-compatible mirror. Remove for non-CN builds. The RUN line is
+# byte-identical to Dockerfile.api / Dockerfile.worker so the npm ci layer stays shared via cache.
+RUN npm ci --ignore-scripts --registry=https://registry.npmmirror.com
+
+RUN npm run build --workspace @nexbuild/platform-shared \
+	&& npm run build --workspace @nexbuild/platform-deployer
+
+FROM node:24-bookworm-slim
+WORKDIR /app
+
+# Workspace root metadata + the installed dependency tree (bullmq/ioredis/drizzle/pg/zod + the
+# workspace links for @nexbuild/platform-shared and @nexbuild/platform-deployer).
+COPY --from=build --chown=node:node /app/package.json ./package.json
+COPY --from=build --chown=node:node /app/node_modules ./node_modules
+COPY --from=build --chown=node:node /app/packages/platform-shared ./packages/platform-shared
+COPY --from=build --chown=node:node /app/packages/platform-deployer ./packages/platform-deployer
+
+# Base app-runtime image sources: the deployer builds `nexbuild-app-runtime:1` from these when the
+# image is missing, so the Dockerfile and its relative COPY path (app-runtime/serve.mjs) stay
+# identical to what `docker compose build app-runtime` uses.
+COPY deploy/app-runtime.Dockerfile /opt/nexbuild/app-runtime-src/Dockerfile
+COPY deploy/app-runtime/serve.mjs /opt/nexbuild/app-runtime-src/app-runtime/serve.mjs
+
+ENV NODE_ENV=production
+
+# Starts as ROOT by default (compose does not override user either): the process stats the mounted
+# socket, joins its host-specific group, then drops to uid 1000 (node, the uid that owns the
+# workspaces/releases volumes) before doing any work (src/lib/privileges.ts). This is what makes
+# the stack machine-agnostic: no DOCKER_GID probing needed when moving it to another host. The drop
+# happens unconditionally at startup, so even a plain `docker run` of this image ends up unprivileged.
+
+# Internal read-only API for platform-server (resources/logs/app data). Never published to the host.
+EXPOSE 8090
+
+CMD ["node", "packages/platform-deployer/dist/index.js"]

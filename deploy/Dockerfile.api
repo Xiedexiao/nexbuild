@@ -1,0 +1,54 @@
+# NexBuild platform API image (platform-server — Fastify control plane).
+# Build context is the repo root:
+#   docker build -f deploy/Dockerfile.api -t nexbuild-api .
+# deploy/docker-compose.yml sets context: .. / dockerfile: deploy/Dockerfile.api.
+#
+# Single-stage layout: the whole repo lives at /app (root .dockerignore excludes
+# node_modules/.git/dist/.data/...). Builds performed here:
+#   1. pi chain (root `npm run build`: chord -> tui -> telemetry -> ai -> agent ->
+#      session-backends -> protocol -> client -> server -> coding-agent bundle).
+#      Produces packages/coding-agent/dist/bundle/cli.js (compose PI_CLI_PATH).
+#   2. @nexbuild/platform-shared (frozen contracts, tsgo)
+#   3. @nexbuild/platform-server (tsgo)
+# NOTE: the ai step no longer needs the network: the model catalog (packages/ai/src/providers/data)
+# is COMMITTED and build:offline reuses it verbatim (the ai package runs build:offline, which skips
+# generate-models; see packages/ai/package.json). Refresh the catalog by running
+# 'npm run generate-models' on a networked host and committing the result.
+#
+# Layers up to the pi-chain RUN are byte-identical to Dockerfile.worker so both
+# images share BuildKit cache.
+
+FROM node:24-bookworm-slim
+WORKDIR /app
+
+# --chown: repo files may be mode 600 on the host; USER node must be able to read
+# them at runtime (e.g. platform sources referenced by env paths).
+COPY --chown=node:node . .
+
+# No lifecycle scripts (husky etc.); native deps ship prebuilt binaries via optionalDependencies.
+# NODE_ENV must NOT be set here: npm omits devDependencies when NODE_ENV=production,
+# and the build needs them (tsgo, esbuild, vite). NODE_ENV is set for runtime below.
+# --registry (CN mirror, build time only): a per-command flag — not `npm config set`/ENV — cannot
+# leak into the runtime image. npm 11's default replace-registry-host=npmjs rewrites lockfile
+# `resolved` URLs pointing at registry.npmjs.org to this path-compatible mirror. Remove for
+# non-CN builds. This RUN line is byte-identical to Dockerfile.web / Dockerfile.worker.
+RUN npm ci --ignore-scripts --registry=https://registry.npmmirror.com
+
+# build:offline reuses the committed catalog instead of refetching models.dev / openrouter.ai /
+# NVIDIA / Vercel Gateway — build hosts with TLS interception or blocked egress (e.g. corporate
+# MITM proxies) must not fail the image build. It also avoids renaming the catalog directory
+# across OverlayFS image layers, which fails with EXDEV inside Docker builds.
+RUN npm run build:offline \
+	&& npm run build --workspace @nexbuild/platform-shared
+
+RUN npm run build --workspace @nexbuild/platform-server
+
+ENV NODE_ENV=production
+
+# Security baseline (00-architecture.md §10): non-root. The one-shot compose
+# `permissions` service chowns the workspaces/releases named volumes to 1000:1000
+# (the uid/gid of `node` in official node images).
+USER node
+
+EXPOSE 8080
+CMD ["node", "packages/platform-server/dist/index.js"]

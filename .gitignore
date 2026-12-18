@@ -1,0 +1,58 @@
+node_modules/
+dist/
+.artifacts/
+*.log
+.DS_Store
+*.tsbuildinfo
+# packages/*/node_modules/
+packages/*/dist/
+packages/*/dist-chrome/
+packages/*/dist-firefox/
+packages/ai/src/providers/.model-generation-*/
+*.cpuprofile
+
+# Environment
+.env
+
+# NexBuild local runtime data (scripts/dev-platform.sh bind dirs, ad-hoc pg/redis/workspaces).
+# ANCHORED ON PURPOSE: gitignore patterns without a leading "/" match at ANY depth, so a bare
+# `data/` also swallowed the tracked source dir packages/platform-deployer/src/data/ — its four
+# modules were never committed and a fresh clone fails to build the deployer image.
+/.data/
+/deploy/data/
+# htpasswd file for the optional private registry (deploy/ha/docker-compose.registry.yml bootstrap)
+/deploy/ha/registry-auth/
+
+# Editor files
+.vscode/
+.zed/
+.idea/
+.claude/
+*.swp
+*.swo
+*~
+
+# Package specific
+.npm/
+coverage/
+.nyc_output/
+.pi_config/
+tui-debug.log
+compaction-results/
+.opencode/
+syntax.jsonl
+out.jsonl
+pi-*.html
+out.html
+packages/coding-agent/binaries/
+todo.md
+plans/
+.pi/hf-sessions/
+.pi/hf-sessions-backup/
+collect.sh
+packages/agent/docs/extensions/pi-server-artifact/index.md
+packages/coding-agent/test/
+deploy/node.tar.gz
+packages/platform-worker/test/*
+!packages/platform-worker/test/frontend-skills.test.ts
+packages/platform-server/test/

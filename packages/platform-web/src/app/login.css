@@ -1,0 +1,180 @@
+/* Login / register — quiet, focused authentication surface. */
+
+.nb-login {
+	min-height: 100vh;
+	min-height: 100dvh;
+	background: var(--nb-page-bg);
+	color: var(--nb-text-1);
+}
+
+.nb-login-stage {
+	min-height: 100vh;
+	min-height: 100dvh;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 64px 20px 40px;
+	box-sizing: border-box;
+}
+
+.nb-login-card {
+	width: 420px;
+	max-width: 100%;
+	box-sizing: border-box;
+	padding: 36px;
+	border: 1px solid var(--nb-border);
+	border-radius: 16px;
+	background: var(--nb-card-bg);
+	box-shadow: var(--nb-shadow-card);
+}
+
+.nb-login-brand {
+	text-align: center;
+	margin-bottom: 24px;
+}
+
+.nb-login-mark {
+	width: 40px;
+	height: 40px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	margin: 0 auto 18px;
+	border: 1px solid var(--nb-border);
+	border-radius: 10px;
+	background: var(--nb-card-bg);
+}
+
+.nb-login-mark .nb-logo-dot {
+	width: 18px;
+	height: 18px;
+	border-radius: 5px;
+}
+
+.nb-login-eyebrow {
+	margin-bottom: 8px;
+	color: var(--nb-text-3);
+	font-size: 12px;
+	font-weight: 500;
+	letter-spacing: 0.08em;
+}
+
+.nb-login-title {
+	margin: 0;
+	color: var(--nb-text-1);
+	font-size: 30px;
+	font-weight: 650;
+	letter-spacing: -0.035em;
+	line-height: 1.15;
+}
+
+.nb-login-tagline {
+	max-width: 300px;
+	margin: 12px auto 0;
+	color: var(--nb-text-2);
+	font-size: 14px;
+	line-height: 1.6;
+}
+
+.nb-login-card .ant-tabs-nav {
+	margin-bottom: 22px;
+}
+
+.nb-login-card .ant-tabs-nav-list {
+	width: 100%;
+}
+
+.nb-login-card .ant-tabs-tab {
+	flex: 1;
+	justify-content: center;
+	margin: 0;
+	padding: 10px 16px;
+}
+
+.nb-login-error {
+	margin-bottom: 18px;
+}
+
+.nb-login-card .ant-form-item {
+	margin-bottom: 18px;
+}
+
+.nb-login-card .ant-form-item-label {
+	padding-bottom: 6px;
+}
+
+.nb-login-card .ant-form-item-label>label {
+	color: var(--nb-text-2);
+	font-size: 13px;
+	font-weight: 500;
+}
+
+.nb-login-card .ant-input-affix-wrapper,
+.nb-login-card .ant-input {
+	border-radius: 8px;
+}
+
+.nb-login-card .ant-input-prefix {
+	color: var(--nb-text-3);
+	margin-inline-end: 8px;
+}
+
+.nb-login-card .ant-input-password-icon {
+	min-width: 32px;
+	min-height: 32px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	margin-inline-end: -8px;
+}
+
+.nb-login-submit.ant-btn {
+	height: 42px;
+	margin-top: 2px;
+	font-weight: 600;
+}
+
+.nb-login-foot {
+	margin: 20px 0 0;
+	color: var(--nb-text-3);
+	font-size: 12px;
+	line-height: 1.6;
+	text-align: center;
+}
+
+.nb-login-theme {
+	position: fixed;
+	top: 16px;
+	right: 20px;
+	z-index: 5;
+}
+
+@media (max-width: 520px) {
+	.nb-login-stage {
+		align-items: flex-start;
+		padding: 76px 16px 24px;
+	}
+
+	.nb-login-card {
+		padding: 28px 22px;
+		border-radius: 14px;
+	}
+
+	.nb-login-title {
+		font-size: 27px;
+	}
+
+	.nb-login-card .ant-input-password-icon {
+		min-width: 40px;
+		min-height: 40px;
+		margin-inline-end: -10px;
+	}
+
+	.nb-login-theme {
+		right: 12px;
+	}
+}
+/* 嵌入适配：紧凑登录卡，隐藏营销 chrome */
+.nb-embed .nb-login-theme, .nb-embed .nb-login-brand, .nb-embed .nb-login-foot { display: none; }
+.nb-embed .nb-login-stage { padding: 16px; }
+.nb-embed .nb-login-card { max-width: 360px; padding: 20px; }

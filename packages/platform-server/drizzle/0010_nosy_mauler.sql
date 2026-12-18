@@ -1,0 +1,2 @@
+ALTER TABLE "nb_releases" ADD COLUMN "source_snapshot_id" uuid;--> statement-breakpoint
+ALTER TABLE "nb_releases" ADD CONSTRAINT "nb_releases_source_snapshot_id_nb_code_snapshots_id_fk" FOREIGN KEY ("source_snapshot_id") REFERENCES "public"."nb_code_snapshots"("id") ON DELETE no action ON UPDATE no action;

@@ -1,0 +1,2 @@
+ALTER TABLE "nb_app_usage_daily" ADD COLUMN "error_responses" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
+ALTER TABLE "nb_app_usage_daily" ADD COLUMN "latency_sum_ms" bigint DEFAULT 0 NOT NULL;

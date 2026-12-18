@@ -1,0 +1,430 @@
+name: nexbuild
+
+# NexBuild platform stack (specs/zhida/00-architecture.md §2, specs/zhida/20-deployment.md §1).
+#   browser -> web (nginx, :3100->80)
+#               /          SPA static (platform-web dist)
+#               /api/*     -> api:8080 (Fastify, SSE with buffering off)
+#               /preview/* -> api:8080 -> worker 4100-4199 (vite/node dev, WS upgrade)
+#               /apps/*    -> api:8080 -> deployer-managed app containers on nexbuild_runtime
+#   api (platform-server) + worker (platform-worker) share the workspaces/releases volumes.
+#   deployer (platform-deployer) is the ONLY service with the Docker socket: it builds per-release
+#   images and runs nb-app-* containers on the runtime network.
+#   app-runtime (one-shot) builds nexbuild-app-runtime:1, the base image every release image uses.
+#
+# Networks are pinned (no default bridge). The subnets below are DEFAULTS: override them with
+# NB_INTERNAL_SUBNET / NB_RUNTIME_SUBNET / NB_EGRESS_SUBNET when they collide with an existing
+# network on the host (docker's own default pool covers 172.17.0.0/16..172.31.255.0/24, so this
+# happens on machines with a VPN or several other compose projects). `node
+# scripts/setup-deploy-env.mjs` reports collisions before you hit them. NB_RUNTIME_SUBNET also caps
+# how many apps can be published at once: app containers take a dynamic address from docker's own
+# IPAM on that network (no pinned per-project IP anymore), so the subnet size IS the ceiling —
+# /24 ≈ 250 apps, /16 ≈ 65k. Widen it here when you need more.
+#   nexbuild_internal 172.31.240.0/24  internal: true — postgres/redis/api/worker/web/deployer/mock
+#   nexbuild_runtime  172.31.241.0/24  api/deployer/mock + published app containers
+#   nexbuild_egress   172.31.242.0/24  outbound internet for worker/api/deployer (NOT internal)
+#   nexbuild_edge     (dynamic)        host-ingress bridge for the web entry port (web only)
+#   app data          deploy/data/apps/{projectId8}/  -> bound into each app container at /data
+# Host exposure: web :3100 ONLY — the single entry; web pages, /api, /preview and /apps are all
+# reachable through it. postgres/redis host debug ports are commented out (local DB debugging only,
+# see the postgres/redis services below and deploy/.env.example).
+# Data lives in host bind mounts under deploy/data/ (NO named volumes — `docker compose up` creates
+# none); see deploy/README.md §0 for the layout, ownership and backup/removal rules.
+
+# json-file log rotation for every service (20 MB x 3 files).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+# Control-plane network. `internal: true` = no egress: platform containers can only talk to each
+# other and to the published apps on the runtime network.
+# NOTE (documented in deploy/README.md): the worker reaches external LLM providers through its own
+# egress. With only internal+runtime networks the platform talks to in-stack providers (e.g. the
+# mock profile); an external provider requires either `internal: false` here or attaching the
+# worker to an explicit egress network. Keeping it internal is the frozen contract (§1).
+x-networks: &internal-network
+  - internal
+
+networks:
+  internal:
+    name: nexbuild_internal
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: ${NB_INTERNAL_SUBNET:-172.31.240.0/24}
+  runtime:
+    name: nexbuild_runtime
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${NB_RUNTIME_SUBNET:-172.31.241.0/24}
+  # Outbound-only network: `internal: true` on nexbuild_internal means a container attached ONLY to it
+  # has no default route, so DNS and TCP to the outside world fail (defect B1: the worker could not
+  # reach registry.npmjs.org or any real LLM provider). worker/api/deployer join this plain bridge to
+  # get egress; postgres/redis/web/mock and published app containers do not.
+  egress:
+    name: nexbuild_egress
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${NB_EGRESS_SUBNET:-172.31.242.0/24}
+  # Host ingress only. Docker does NOT publish host ports for a container whose primary network is
+  # `internal: true` (measured on 28.5.1: `docker port` is empty and nothing listens on the host), so
+  # the one service that publishes a host port (web) joins this plain bridge FIRST and the control
+  # plane second. No platform traffic uses this network: only web is attached, and no app container
+  # can reach it. (postgres/redis debug ports are commented out, so they stay off this network too.)
+  edge:
+    name: nexbuild_edge
+    driver: bridge
+
+services:
+  # One-shot init: compose auto-creates bind-mount directories as root, but api/worker/deployer run
+  # as USER node (uid/gid 1000) and write /data/workspaces + /data/releases. Chown those two to 1000
+  # and pre-create the postgres/redis dirs (their entrypoints chown them to 999 when they start as
+  # root, so this is belt and braces for first boot on a bind mount). npm-cache is the worker's
+  # persistent npm cache (NPM_CONFIG_CACHE=/npm-cache); npm refuses a cache dir it cannot write.
+  permissions:
+    image: busybox:1.37
+    command:
+      - sh
+      - -c
+      - "mkdir -p /data/workspaces /data/releases /data/pgdata /data/redisdata /data/apps /data/npm-cache && chown 1000:1000 /data/workspaces /data/releases /data/apps /data/npm-cache"
+    volumes:
+      - ./data/workspaces:/data/workspaces
+      - ./data/releases:/data/releases
+      - ./data/pgdata:/data/pgdata
+      - ./data/redisdata:/data/redisdata
+      - ./data/apps:/data/apps
+      - ./data/npm-cache:/data/npm-cache
+    restart: "no"
+    # data-only init: no network at all (never the default bridge)
+    network_mode: "none"
+    logging: *default-logging
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nexbuild}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexbuild}
+      POSTGRES_DB: ${POSTGRES_DB:-nexbuild}
+    volumes:
+      - ./data/pgdata:/var/lib/postgresql/data
+    # No host port published — web :3100 is the stack's single entry. For local DB debugging
+    # (scripts/dev-platform.sh / e2e-local.mjs / a psql client connect via the host loopback)
+    # uncomment temporarily, together with the redis block below — and note that a published port
+    # additionally requires edge as the PRIMARY network (networks: [edge, internal]):
+    # ports:
+    #   - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nexbuild} -d ${POSTGRES_DB:-nexbuild}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging: *default-logging
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - ./data/redisdata:/data
+    # No host port published — web :3100 is the stack's single entry. For local debugging uncomment
+    # temporarily, together with the postgres block above, and re-attach to edge first
+    # (networks: [edge, internal]). docker-compose.infra.yml keeps its own REDIS_HOST_PORT
+    # (default 6379), a separate variable so both stacks can run side by side.
+    # ports:
+    #   - "127.0.0.1:${REDIS_STACK_HOST_PORT:-6380}:6379"
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    logging: *default-logging
+    restart: unless-stopped
+
+  api:
+    build:
+      # build context is the repo root; this file lives in deploy/.
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      DATABASE_URL: postgres://${POSTGRES_USER:-nexbuild}:${POSTGRES_PASSWORD:-nexbuild}@postgres:5432/${POSTGRES_DB:-nexbuild}
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in deploy/.env}
+      # hostname of the worker that api's /preview/:id/* reverse proxy targets
+      WORKER_HOST: ${WORKER_HOST:-worker}
+      # pi RPC CLI bundle built into the images by the pi chain (kept in sync across api/worker)
+      PI_CLI_PATH: ${PI_CLI_PATH:-/app/packages/coding-agent/dist/bundle/cli.js}
+      WORKSPACES_DIR: /data/workspaces
+      RELEASES_DIR: /data/releases
+      # read-only internal API of the deployer (resources/logs/app data); the api container has no
+      # docker socket, so every live Docker fact comes from here (20-deployment.md §7)
+      NB_DEPLOYER_URL: ${NB_DEPLOYER_URL:-http://deployer:8090}
+      # docker (default) = published apps are containers managed by the deployer, /apps proxies to the
+      # container; process = v1 fallback, /apps serves the artifact/runtime inside the worker
+      RUNTIME_MODE: ${RUNTIME_MODE:-docker}
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      # How many proxies in front of the api may set X-Forwarded-For (hop budget, see
+      # packages/platform-server/src/app.ts). 1 = the web nginx here; set 2 in deploy/.env when an
+      # external reverse proxy is placed in front (otherwise req.ip collapses to the web nginx and
+      # per-IP rate limits — e.g. 5 login attempts/min — are shared by every external visitor).
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
+      # /api/v1 每分钟每桶请求数；0 = 关闭通用限流（登录接口防爆破不受此值控制）。
+      RATE_LIMIT_API_PER_MINUTE: ${RATE_LIMIT_API_PER_MINUTE:-900}
+      # 桌面嵌入适配：/internal/* 信任锚（与桌面 config.json 的 nexbuild_internal_token、
+      # 后端 .env 的 NEXBUILD_INTERNAL_TOKEN 必须同值；空=禁用内部端点）
+      NB_DESKTOP_SYNC_TOKEN: ${NB_DESKTOP_SYNC_TOKEN:-}
+      # new-api 模型目录自动同步（桌面「拿模型」流程服务端移植）
+      NB_NEWAPI_AUTO_SYNC: ${NB_NEWAPI_AUTO_SYNC:-1}
+      NB_NEWAPI_BASE_URL: ${NB_NEWAPI_BASE_URL:-}
+      # 模型解析优先级（与 worker 同值）：user=按人可用目录优先、gateway=共享网关优先
+      NB_MODEL_PRIORITY: ${NB_MODEL_PRIORITY:-user}
+      NB_NEWAPI_PLATFORM_SK: ${NB_NEWAPI_PLATFORM_SK:-}
+      NB_NEWAPI_PROVISION_USERNAME: ${NB_NEWAPI_PROVISION_USERNAME:-}
+      NB_NEWAPI_PROVISION_PASSWORD: ${NB_NEWAPI_PROVISION_PASSWORD:-}
+      NB_NEWAPI_PROVISION_TOKEN_NAME: ${NB_NEWAPI_PROVISION_TOKEN_NAME:-nexbuild}
+      NB_NEWAPI_USER_AUTO_SYNC: ${NB_NEWAPI_USER_AUTO_SYNC:-1}
+      NB_NEWAPI_USER_PASSWORD: ${NB_NEWAPI_USER_PASSWORD:-}
+      NB_NEWAPI_TOKEN_GROUP: ${NB_NEWAPI_TOKEN_GROUP:-}
+      NB_DESKTOP_BACKEND_URL: ${NB_DESKTOP_BACKEND_URL:-}
+    volumes:
+      - ./data/workspaces:/data/workspaces
+      - ./data/releases:/data/releases
+    # api needs the runtime network: /apps/{slug}/* is reverse proxied to the app containers by name.
+    # egress: provider checks (/admin/providers/:id/test) and future outbound calls.
+    networks: [internal, runtime, egress]
+    depends_on:
+      permissions:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # /api/v1/health/live is provided by platform-server (WS2); until it lands the
+      # container runs but reports unhealthy.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/v1/health/live').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1g
+    logging: *default-logging
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.worker
+    # tini-style init: reaps spawned pi/vite/node children of the generation sandbox
+    init: true
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://${POSTGRES_USER:-nexbuild}:${POSTGRES_PASSWORD:-nexbuild}@postgres:5432/${POSTGRES_DB:-nexbuild}
+      REDIS_URL: redis://redis:6379
+      # required by platform-worker (loadWorkerEnv): derives the nb_providers.api_key
+      # decryption key (AES-256-GCM, HKDF) from this secret
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in deploy/.env}
+      # own hostname as advertised in nb_previews.worker_host (api resolves it on the compose network)
+      WORKER_HOST: ${WORKER_HOST:-worker}
+      # pi RPC CLI bundle path inside this image
+      PI_CLI_PATH: ${PI_CLI_PATH:-/app/packages/coding-agent/dist/bundle/cli.js}
+      # platform pi extension loaded into every engine session (tool guard + ask_user bridge).
+      # NOTE: platform-worker currently auto-resolves ../engine/platform-ext.{js,ts} next to
+      # its own module and does not read this var; the value is kept accurate for forward
+      # compatibility. Actual source location: packages/platform-worker/src/engine/platform-ext.ts
+      PLATFORM_EXT_PATH: ${PLATFORM_EXT_PATH:-/app/packages/platform-worker/src/engine/platform-ext.ts}
+      WORKSPACES_DIR: /data/workspaces
+      RELEASES_DIR: /data/releases
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      # 模型解析优先级（与 api 同值）：user=按人可用目录优先、gateway=共享网关优先
+      NB_MODEL_PRIORITY: ${NB_MODEL_PRIORITY:-user}
+      PREVIEW_HOST: ${WORKER_HOST:-worker}
+      # Port capacity: left unset by default so the admin console (设置 → 容量与端口) governs the preview
+      # range, letting a running instance widen it without a redeploy. Set PREVIEW_PORT_MIN/MAX here to
+      # pin this node — an explicit value always wins over the console setting.
+      PREVIEW_PORT_MIN: ${PREVIEW_PORT_MIN:-}
+      PREVIEW_PORT_MAX: ${PREVIEW_PORT_MAX:-}
+      # RUNTIME_MODE=process keeps the pre-v3 behaviour (unsigned node runtime spawned inside this
+      # container). docker (default) publishes through the deployer instead. See deploy/README.md.
+      RUNTIME_MODE: ${RUNTIME_MODE:-docker}
+      # persistent npm cache (v4 §3-G3): generated apps install react/antd-scale dependency trees
+      # inside this container; a warm cache turns repeat installs from minutes into seconds.
+      NPM_CONFIG_CACHE: /npm-cache
+      # registry written into every generated workspace's .npmrc: a CN mirror by default so npm
+      # metadata round-trips stay fast; override to https://registry.npmjs.org where required.
+      NB_NPM_REGISTRY: ${NB_NPM_REGISTRY:-https://registry.npmmirror.com}
+    volumes:
+      - ./data/workspaces:/data/workspaces
+      - ./data/releases:/data/releases
+      # npm cache dir referenced by NPM_CONFIG_CACHE; created + chown 1000 by the permissions service
+      - ./data/npm-cache:/npm-cache
+    # egress: the worker calls real LLM providers and runs `npm install` for generated backends
+    networks: [internal, egress]
+    depends_on:
+      permissions:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Heartbeat file: platform-worker (WS3) must `touch /tmp/nb-worker-alive` every ~30s.
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(require('fs').existsSync('/tmp/nb-worker-alive') ? 0 : 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: 4g
+    logging: *default-logging
+    restart: unless-stopped
+
+  # Deployment manager (specs/zhida/20-deployment.md §2): consumes QUEUE_DEPLOY, builds one image per
+  # release, runs nb-app-{slug}-r{seq} containers on nexbuild_runtime, reconciles drift every 30s and
+  # serves the api's read-only resources/logs/app-data queries. It is the only service with the
+  # Docker socket.
+  deployer:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.deployer
+    # tini-style init: reaps helper containers' processes and forwards signals for graceful shutdown
+    init: true
+    # Starts as root on purpose: the deployer process stats the mounted socket, joins its group and
+    # drops to uid 1000 before doing any work (src/lib/privileges.ts). The socket's group id is
+    # HOST-SPECIFIC (989/999/1001 on native Linux, 0 inside the Docker Desktop VM), so this beats
+    # the old user+group_add+DOCKER_GID setup: the same files work on every machine, no probing.
+    # NB_DEPLOYER_DROP_PRIVS=0 opts out (then you must grant the group yourself, e.g. group_add).
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://${POSTGRES_USER:-nexbuild}:${POSTGRES_PASSWORD:-nexbuild}@postgres:5432/${POSTGRES_DB:-nexbuild}
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in deploy/.env}
+      RELEASES_DIR: /data/releases
+      WORKSPACES_DIR: /data/workspaces
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3100}
+      WORKER_HOST: ${WORKER_HOST:-worker}
+      # path of the socket INSIDE this container; must equal the mount target below
+      DOCKER_SOCKET: ${DOCKER_SOCKET:-/var/run/docker.sock}
+      # base runtime image every release image is built FROM; sources are bundled in this image at
+      # APP_RUNTIME_SRC_DIR so the deployer can build it on demand
+      APP_RUNTIME_IMAGE: ${APP_RUNTIME_IMAGE:-nexbuild-app-runtime:1}
+      APP_RUNTIME_SRC_DIR: /opt/nexbuild/app-runtime-src
+      NB_BACKUPS_DIR: /data/releases/.backups
+      # HOST path of the app data tree (absolute!). Empty = derive it from this container's own
+      # /data/apps mount. Each project gets {dir}/{projectId8}, bound into the app container at /data.
+      NB_APP_DATA_HOST_DIR: ${NB_APP_DATA_HOST_DIR:-}
+      NB_DEPLOYER_HTTP_PORT: "8090"
+      NB_RECONCILE_INTERVAL_MS: ${NB_RECONCILE_INTERVAL_MS:-30000}
+      NB_DEPLOYER_HEARTBEAT_FILE: /tmp/nb-deployer-alive
+      # default app container limits (spec §2.3); the admin console can override per action
+      NB_APP_CPUS: ${NB_APP_CPUS:-0.5}
+      NB_APP_MEMORY_MB: ${NB_APP_MEMORY_MB:-512}
+      NB_APP_PIDS_LIMIT: ${NB_APP_PIDS_LIMIT:-256}
+      # optional shared token for /internal/* (default: internal network isolation only)
+      NB_INTERNAL_TOKEN: ${NB_INTERNAL_TOKEN:-}
+    volumes:
+      # the ONLY docker socket mount in the stack. The SOURCE is overridable because the socket is
+      # not at /var/run/docker.sock everywhere: rootless docker uses $XDG_RUNTIME_DIR/docker.sock and
+      # Colima/OrbStack/Rancher Desktop each expose their own path. Override DOCKER_SOCKET_HOST
+      # (daemon-side path) together with DOCKER_SOCKET (where it lands in this container), or let
+      # `node scripts/setup-deploy-env.mjs --socket <path>` write both.
+      - ${DOCKER_SOCKET_HOST:-/var/run/docker.sock}:${DOCKER_SOCKET:-/var/run/docker.sock}
+      - ./data/releases:/data/releases
+      # app data tree: each project's directory here is bind-mounted into its app container at /data
+      # (no docker volumes anywhere in this stack)
+      - ./data/apps:/data/apps
+      # read-only: the deployer only reads release artifacts, never writes the workspace tree
+      - ./data/workspaces:/data/workspaces:ro
+    # egress: the Docker Engine pulls base images for release builds through the daemon, but the
+    # deployer itself may also fetch build inputs — keep it reachable outbound like worker/api.
+    networks: [internal, runtime, egress]
+    depends_on:
+      permissions:
+        condition: service_completed_successfully
+      # the base runtime image must exist before the first release image is built
+      app-runtime:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Heartbeat file written by platform-deployer every 30s; the container is unhealthy (and stays
+    # out of rotation) when the Docker socket is unreachable, because startup fails fast.
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(require('fs').existsSync('/tmp/nb-deployer-alive') ? 0 : 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1g
+    logging: *default-logging
+    restart: unless-stopped
+
+  # Base runtime image for published apps (nexbuild-app-runtime:1), built as a one-shot "image
+  # builder" service exactly like `permissions`: `up -d --build` builds and runs it, it exits 0
+  # immediately, and the deployer waits for it (depends_on: service_completed_successfully). That
+  # makes the image deterministic for every later `docker compose up`, and the deployer can also
+  # build it on demand when it is missing. Standalone build: `docker compose ... build app-runtime`.
+  app-runtime:
+    image: ${APP_RUNTIME_IMAGE:-nexbuild-app-runtime:1}
+    build:
+      context: .
+      dockerfile: app-runtime.Dockerfile
+    entrypoint: ["node", "-e", "console.log('nexbuild-app-runtime ready')"]
+    network_mode: "none"
+    restart: "no"
+    logging: *default-logging
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+      # 公共路径无需任何配置：前端产物用相对 base "./" + hash 路由，天然前缀无关，
+      # 一份镜像服务任意挂载前缀（见 deploy/README.md §13）。
+    ports:
+      - "${WEB_PORT:-3100}:80"
+    networks: [edge, internal]
+    depends_on:
+      - api
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *default-logging
+    restart: unless-stopped
+
+  # Optional deterministic mock LLM for e2e tests (never started by default):
+  #   docker compose --profile mock ... up -d
+  # On the compose networks it is reachable at http://mock:18099/v1
+  # (admin provider config: baseUrl http://mock:18099/v1, apiKey "mock", model "mock-model").
+  # It joins the runtime network too so both api and worker resolve it the same way.
+  mock:
+    profiles: ["mock"]
+    image: node:24-alpine
+    volumes:
+      - ../scripts:/scripts:ro
+    command: ["node", "/scripts/mock-provider.mjs", "18099"]
+    networks: [internal, runtime]
+    logging: *default-logging
+    restart: "no"

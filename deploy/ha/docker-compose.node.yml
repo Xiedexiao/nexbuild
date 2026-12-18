@@ -1,0 +1,494 @@
+name: nexbuild-ha-node
+
+# NexBuild worker-node stack. Run ONE of these per worker host, each with its own deploy/ha/.env.
+# See deploy/ha/README.md; the control plane (docker-compose.control.yml) runs elsewhere and the
+# Postgres/Redis/object store are external to both.
+#
+# What a node owns, and why it cannot be replaced by "more replicas" of a control-plane service:
+#   - a Docker daemon: the deployer is the only container in the whole platform that mounts
+#     docker.sock, and every published app runs as a container on THIS host;
+#   - local disk: ${NB_DATA_ROOT}/{workspaces,releases,apps,npm-cache}. A project's workspace and its
+#     published app data never leave this host, so nb_deployments.node_id pins all later actions here;
+#   - two per-host port ranges: 4100-4199 (previews) and 4300-4399 (RUNTIME_MODE=process runtimes).
+#     Two workers on one host would hand the same port to two vite servers, so the scale unit is
+#     "one node = one worker + one deployer", never `--scale worker=N` on a single host.
+#
+# Node identity is what makes the cluster a cluster instead of N independent single-host installs:
+#   NB_NODE_ID           unique per host. The code default is the CONSTANT "default"
+#                        (DEFAULT_DEPLOY_NODE_ID), so forgetting it does not fail — it silently makes
+#                        every node claim the same id, and then two reconcilers own the same
+#                        nb_deployments rows (double-master: both act on the same container). Hence the
+#                        `:?` below, which turns that into a startup error.
+#   NB_NODE_API_URL      base URL other nodes/control plane use to reach an api that can serve this
+#                        node's containers (nb_deploy_nodes.api_url).
+#   NB_NODE_DEPLOYER_URL this node's deployer /internal/* base URL as seen from other hosts
+#                        (nb_deploy_nodes.deployer_url) — the resources/logs/app-data read-through.
+#   NB_NODE_CAPACITY     max concurrently online app containers accepted here; the placement input
+#                        next to active_deployments. Empty = bounded only by NB_RUNTIME_SUBNET.
+# The deployer re-registers all of it every NB_NODE_HEARTBEAT_MS on its own timer (NOT inside the
+# reconcile loop, so a queue-only instance with NB_RECONCILE_ENABLED=0 stays registered and
+# schedulable). Readers derive staleness from last_heartbeat_at; `status` is only ever changed by an
+# operator (draining).
+
+# json-file log rotation for every service (20 MB x 3 files), identical to the single-host stack.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+networks:
+  # Per-host platform network for worker + deployer. Not `internal: true`: both must reach the
+  # external Postgres/Redis, the object store, npm registries and the LLM providers, and none of that
+  # is inside this compose project (the single-host stack solves the same problem with a separate
+  # nexbuild_egress network next to an internal control plane — here there is nothing left to keep
+  # internal, so one plain bridge is enough).
+  # Listed FIRST for services that publish host ports: docker silently ignores `ports:` when the
+  # primary network is internal (measured on 28.5.1, see deploy/README.md §1).
+  node:
+    name: nexbuild_ha_node
+    driver: bridge
+    ipam:
+      config:
+        # 172.31.244.0/24: the first /24 after the single-host stack's 240/241/242, so a host that
+        # (against the README's advice) runs both stacks still does not overlap.
+        - subnet: ${NB_NODE_SUBNET:-172.31.244.0/24}
+  # Published app containers live here. The NAME is a frozen contract constant
+  # (PLATFORM_RUNTIME_NETWORK = "nexbuild_runtime") and the deployer looks it up by name, failing a
+  # deployment with "runtime network nexbuild_runtime not found" when it is missing — so this network
+  # must exist on every node before the first publish. The variable below is the same one the deployer
+  # reads, so the two cannot drift; override both only to coexist with another stack on this host.
+  # Its size is the per-node ceiling on simultaneously online apps (docker's IPAM hands each app
+  # container a dynamic address from it): /24 ~= 250, /16 ~= 65k.
+  # Not internal, matching the single-host stack's P2 product decision that a generated app may call
+  # external APIs. Add `internal: true` here to cut app egress: the api's /apps proxy resolves app
+  # containers by NAME on this network, so framing/routing is unaffected — only the apps' own outbound
+  # calls stop working.
+  runtime:
+    name: ${PLATFORM_RUNTIME_NETWORK:-nexbuild_runtime}
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${NB_RUNTIME_SUBNET:-172.31.241.0/24}
+
+services:
+  # One-shot init. compose creates bind-mount directories as root, but worker/deployer run as USER
+  # node (uid/gid 1000) and write workspaces/releases/npm-cache, and the deployer creates
+  # {apps}/{sha256(projectId)[:16]} as uid 1000 before binding it into an app container that also runs
+  # as node. No pgdata/redisdata here: Postgres and Redis are external in this topology.
+  permissions:
+    image: busybox:1.37
+    command:
+      - sh
+      - -c
+      - "mkdir -p /data/workspaces /data/releases /data/apps /npm-cache && chown 1000:1000 /data/workspaces /data/releases /data/apps /npm-cache"
+    volumes:
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/workspaces:/data/workspaces
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/releases:/data/releases
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/apps:/data/apps
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/npm-cache:/npm-cache
+    restart: "no"
+    # data-only init: no network at all (never the default bridge)
+    network_mode: "none"
+    logging: *default-logging
+
+  # Node-local api. This is what makes cross-node /apps serving AND cross-node workspace reads work.
+  #
+  # Two forwarding targets in one service:
+  #   1. /apps: a published app's container name is a DNS alias on THIS host's nexbuild_runtime
+  #      network, so a control-plane replica attached only to nexbuild_ha_control gets ENOTFOUND
+  #      when it dials it. platform-server therefore compares nb_deployments.node_id against its own
+  #      NB_NODE_ID and, on a mismatch, forwards the original /apps/{slug}/* path to that node's
+  #      nb_deploy_nodes.api_url.
+  #   2. workspace reads: the worker beside this api stamps THIS NB_NODE_ID into nb_projects.node_id
+  #      when it claims a generation turn, and the control plane forwards file-tree / data-browser /
+  #      export requests for that project here (forwardWorkspaceRead), where the read-only
+  #      workspaces mount below answers them from local disk.
+  #
+  # It runs with the SAME NB_NODE_ID as the deployer and worker beside it, so resolveNodeRoute
+  # answers "local" and it serves from disk / dials the container name instead of forwarding again
+  # (that equality is the loop guard — a node api whose NB_NODE_ID did not match its deployer's would
+  # forward to itself).
+  #
+  # Consequences to keep in mind:
+  #   - NB_NODE_API_URL below must be an address other hosts can reach, and it is what the deployer
+  #     heartbeats into nb_deploy_nodes.api_url.
+  #   - Do NOT put this instance in the load balancer's upstream: it is a forwarding target for app
+  #     and workspace traffic, not a general API replica. It only holds THIS node's workspaces, so
+  #     user traffic landing here directly would 404/forward for projects generated elsewhere.
+  #   - It still runs migrations and the first-boot seed. Both are multi-instance safe: migrations
+  #     take a pg_advisory_lock and the bootstrap admin insert is onConflictDoNothing.
+  api:
+    image: ${API_IMAGE:-nexbuild-ha-api:1}
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.api
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must point at the shared Postgres}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL must point at the shared Redis}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in deploy/ha/.env}
+      NB_ENCRYPTION_SECRET: ${NB_ENCRYPTION_SECRET:-}
+      # MUST equal this node's deployer NB_NODE_ID (see the loop guard above).
+      NB_NODE_ID: ${NB_NODE_ID:?NB_NODE_ID must be set and unique per node}
+      # Same shared deployer as the local one; per-node resolution re-targets it for remote rows.
+      DEPLOYER_INTERNAL_URL: http://deployer:8090
+      DEPLOYER_TIMEOUT_MS: ${DEPLOYER_TIMEOUT_MS:-8000}
+      NB_INTERNAL_TOKEN: ${NB_INTERNAL_TOKEN:-}
+      RUNTIME_MODE: ${RUNTIME_MODE:-docker}
+      APP_RUNTIME_PORT: ${APP_RUNTIME_PORT:-3000}
+      WORKSPACES_DIR: /data/workspaces
+      RELEASES_DIR: /data/releases
+      PI_CLI_PATH: ${PI_CLI_PATH:-/app/packages/coding-agent/dist/bundle/cli.js}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?PUBLIC_BASE_URL must be the load balancer's public URL}
+      WORKER_HOST: ${NB_NODE_ADVERTISE_HOST:-worker}
+      DATABASE_POOL_MAX: ${NODE_API_DATABASE_POOL_MAX:-5}
+      DATABASE_STATEMENT_TIMEOUT_MS: ${DATABASE_STATEMENT_TIMEOUT_MS:-30000}
+      DATABASE_CONNECTION_TIMEOUT_MS: ${DATABASE_CONNECTION_TIMEOUT_MS:-10000}
+      DATABASE_IDLE_TIMEOUT_MS: ${DATABASE_IDLE_TIMEOUT_MS:-30000}
+      MAX_SSE_CONNECTIONS: ${MAX_SSE_CONNECTIONS:-5000}
+      # Behind no proxy of its own: the control-plane api forwards the original request, so XFF must
+      # not be re-interpreted here or the client IP (and therefore the rate-limit bucket) would drift.
+      TRUST_PROXY_HOPS: ${NODE_API_TRUST_PROXY_HOPS:-0}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      RATE_LIMIT_API_PER_MINUTE: ${RATE_LIMIT_API_PER_MINUTE:-900}
+      RATE_LIMIT_LOGIN_PER_MINUTE: ${RATE_LIMIT_LOGIN_PER_MINUTE:-5}
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/workspaces:/data/workspaces:ro
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/releases:/data/releases:ro
+    ports:
+      # Reachable from other hosts: this is the port NB_NODE_API_URL advertises. Bind it to the
+      # private interface, not 0.0.0.0 — /apps/{slug} on a private app is authenticated by a
+      # path-scoped cookie the control plane issues, and this port bypasses the LB.
+      - "${NB_NODE_API_BIND_IP:-127.0.0.1}:${NB_NODE_API_PORT:-8081}:8080"
+    # `node` first (port publishing), plus `runtime` so app container names resolve.
+    networks: [node, runtime]
+    depends_on:
+      permissions:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8080/api/v1/health/live').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: "${NODE_API_CPUS:-1}"
+          memory: ${NODE_API_MEMORY:-1g}
+    logging: *default-logging
+    restart: unless-stopped
+
+  worker:
+    image: ${WORKER_IMAGE:-nexbuild-ha-worker:1}
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.worker
+    # tini-style init: reaps the spawned pi/vite/node children of the generation sandbox
+    init: true
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must point at the shared Postgres}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL must point at the shared Redis}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be identical on every host of the cluster}
+      # Must equal the api's value: both derive the nb_providers.api_key cipher key from it.
+      NB_ENCRYPTION_SECRET: ${NB_ENCRYPTION_SECRET:-}
+      # Per-worker pool. Counted in the cluster-wide arithmetic: every node contributes one worker
+      # pool plus one deployer pool on top of the api replicas' pools.
+      DATABASE_POOL_MAX: ${WORKER_DATABASE_POOL_MAX:-10}
+      # Looser than the api's 30s: publish builds and long event writes run through this pool and are
+      # not on a user's request path.
+      DATABASE_STATEMENT_TIMEOUT_MS: ${WORKER_DATABASE_STATEMENT_TIMEOUT_MS:-60000}
+      # This node's identity. MUST equal the api's and deployer's NB_NODE_ID on this host: the worker
+      # stamps it into nb_projects.node_id when it claims a generation turn, and that column is how the
+      # control-plane api later knows which node holds the project's workspace on disk — file tree,
+      # data-browser and export reads are forwarded to that node's api. Without it every worker would
+      # default to "default" and workspace routing would point at the wrong host.
+      NB_NODE_ID: ${NB_NODE_ID:?NB_NODE_ID must be set and unique per node}
+      # THIS IS THE PER-HOST VALUE THAT MUST DIFFER BETWEEN NODES.
+      # The worker writes it into nb_previews.worker_host, and the api's /preview/:id/* proxy dials
+      # http://{worker_host}:{web_port} from the control-plane host. A compose service name ("worker")
+      # only resolves inside this host's bridge network, so it must be an address the control plane can
+      # route to: this node's private IP or a DNS name pointing at it. The matching host port ranges
+      # are published below.
+      WORKER_HOST: ${NB_NODE_ADVERTISE_HOST:?NB_NODE_ADVERTISE_HOST must be this node's address as seen from the control plane (IP or DNS name)}
+      PREVIEW_HOST: ${NB_NODE_ADVERTISE_HOST:?NB_NODE_ADVERTISE_HOST must be this node's address as seen from the control plane (IP or DNS name)}
+      PI_CLI_PATH: ${PI_CLI_PATH:-/app/packages/coding-agent/dist/bundle/cli.js}
+      PLATFORM_EXT_PATH: ${PLATFORM_EXT_PATH:-/app/packages/platform-worker/src/engine/platform-ext.ts}
+      WORKSPACES_DIR: /data/workspaces
+      RELEASES_DIR: /data/releases
+      # Concurrent generation turns on this node (BullMQ concurrency; the admin console's
+      # settings.generation_concurrency overrides it at runtime, cluster-wide).
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      # Preview ports are allocated INSIDE this container. The published host ranges below interpolate
+      # these same four variables, so the two cannot drift apart (a drift means the api dials a port
+      # nothing listens on and every preview shows a 502). Narrow them to cap how many previews one
+      # node can host — see the port-count note under `ports:`. Explicit values here WIN over the
+      # admin console's 容量与端口 settings, because the host-published range must stay in lockstep.
+      PREVIEW_PORT_MIN: ${PREVIEW_PORT_MIN:-4100}
+      PREVIEW_PORT_MAX: ${PREVIEW_PORT_MAX:-4199}
+      RELEASE_PORT_MIN: ${RELEASE_PORT_MIN:-4300}
+      RELEASE_PORT_MAX: ${RELEASE_PORT_MAX:-4399}
+      # Cluster-wide identical: the LB's public URL, embedded in preview/publish links.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?PUBLIC_BASE_URL must be the load balancer's public URL}
+      # docker: the worker only declares intent and the deployer builds/runs the container. process
+      # would host the runtime inside this container and needs the 4300-4399 range published.
+      RUNTIME_MODE: ${RUNTIME_MODE:-docker}
+      # Warm npm cache: generated apps install react/antd-scale trees inside this container, and a
+      # cache hit turns minutes into seconds. Node-local by nature (it is a cache), never shared.
+      NPM_CONFIG_CACHE: /npm-cache
+      # --- object storage: REQUIRED for more than one node ---
+      # The publish pipeline packs {static,server,manifest.json} into one tar and uploads it; a
+      # deployer on ANOTHER host downloads and unpacks that tar into a temp dir before building the
+      # release image. With ENDPOINT/BUCKET empty the worker writes only to its local RELEASES_DIR and
+      # the deployer reads only its own — which is exactly why the single-host stack works and a
+      # cluster silently fails to deploy anywhere but the publishing node.
+      # These credentials are stripped from every child process (sanitizeEnv), so the engine and the
+      # generated app code never see them.
+      NB_OBJECT_STORE_ENDPOINT: ${NB_OBJECT_STORE_ENDPOINT:-}
+      NB_OBJECT_STORE_BUCKET: ${NB_OBJECT_STORE_BUCKET:-}
+      NB_OBJECT_STORE_REGION: ${NB_OBJECT_STORE_REGION:-us-east-1}
+      NB_OBJECT_STORE_ACCESS_KEY: ${NB_OBJECT_STORE_ACCESS_KEY:-}
+      NB_OBJECT_STORE_SECRET_KEY: ${NB_OBJECT_STORE_SECRET_KEY:-}
+      # 1 = path-style (http://endpoint/bucket/key), which is what MinIO/SeaweedFS/RustFS and most
+      # self-hosted S3 endpoints need; 0 = virtual-host style (http://bucket.endpoint/key) for AWS S3.
+      NB_OBJECT_STORE_PATH_STYLE: ${NB_OBJECT_STORE_PATH_STYLE:-1}
+      # Key prefix; object keys are {prefix}/releases/{projectId}/{seq}/artifact.tar for publish
+      # artifacts and {prefix}/workspaces/{projectId}/workspace.tar for workspace snapshots.
+      NB_OBJECT_STORE_PREFIX: ${NB_OBJECT_STORE_PREFIX:-nexbuild}
+      # Workspace snapshots: pack the project workspace to the object store at the end of a turn and
+      # pull it back when a turn for the same project lands on a node that has never seen it. This is
+      # what lets generation be rescheduled across nodes — without it a project is pinned to the node
+      # whose local disk holds its workspace. Defaults to ON whenever the object store is configured,
+      # so 0 is only for deliberately pinning projects to one node. node_modules/.git/package caches
+      # are excluded (rebuildable and huge); .sessions is included (pi resumes the conversation from
+      # it); .pi-agent is excluded because models.json embeds DECRYPTED provider api keys and is
+      # re-materialized from the DB every turn anyway. Best-effort by design: a failed upload logs a
+      # warning and never fails the turn.
+      NB_WORKSPACE_SNAPSHOT: ${NB_WORKSPACE_SNAPSHOT:-}
+      GENERATION_TIMEOUT_MS: ${GENERATION_TIMEOUT_MS:-1800000}
+    volumes:
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/workspaces:/data/workspaces
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/releases:/data/releases
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/npm-cache:/npm-cache
+    # `node` first: see the port-publishing note on the network definition.
+    networks: [node]
+    ports:
+      # Previews (and, in RUNTIME_MODE=process, published runtimes) are per-host container port
+      # ranges that the control-plane api must dial directly — nb_previews.worker_host is this node's
+      # advertised address and there is no proxy in between. The full default ranges mean 100
+      # concurrent previews per node.
+      # SECURITY: these are dev servers running LLM-generated code. Nothing outside the control-plane
+      # host needs them, so restrict the ranges to those addresses with a firewall / security group,
+      # or set NB_NODE_BIND_IP to a private NIC address. End users never touch these ports: they go
+      # through the LB's /preview/ and the api's reverse proxy.
+      # PORT COUNT: docker spawns one userland-proxy process per published port by default, so the two
+      # full ranges cost ~200 processes per node. Either narrow PREVIEW_PORT_MIN/MAX (fewer concurrent
+      # previews, fewer ports) or set "userland-proxy": false in /etc/docker/daemon.json on node hosts
+      # (iptables DNAT keeps working; only loopback/hairpin access to published ports stops).
+      - "${NB_NODE_BIND_IP:-0.0.0.0}:${PREVIEW_PORT_MIN:-4100}-${PREVIEW_PORT_MAX:-4199}:${PREVIEW_PORT_MIN:-4100}-${PREVIEW_PORT_MAX:-4199}"
+      # Only used by RUNTIME_MODE=process, where the worker hosts the published runtime itself. In the
+      # default docker mode nothing listens here — delete this line on docker-only nodes to get those
+      # 100 host ports (and their proxies) back.
+      - "${NB_NODE_BIND_IP:-0.0.0.0}:${RELEASE_PORT_MIN:-4300}-${RELEASE_PORT_MAX:-4399}:${RELEASE_PORT_MIN:-4300}-${RELEASE_PORT_MAX:-4399}"
+    depends_on:
+      permissions:
+        condition: service_completed_successfully
+    # Heartbeat file: platform-worker touches /tmp/nb-worker-alive every ~30s.
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(require('fs').existsSync('/tmp/nb-worker-alive') ? 0 : 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          cpus: ${WORKER_CPUS:-4}
+          memory: ${WORKER_MEMORY:-4g}
+    logging: *default-logging
+    restart: unless-stopped
+
+  # Deployment manager for THIS node: consumes the intake queue nb:deploy plus its own
+  # nb:deploy:{NB_NODE_ID}, builds one image per release, runs nb-app-* containers on nexbuild_runtime,
+  # reconciles drift every 30s and serves the read-only resources/logs/app-data API.
+  deployer:
+    image: ${DEPLOYER_IMAGE:-nexbuild-ha-deployer:1}
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.deployer
+    # tini-style init: reaps helper containers' processes and forwards signals for graceful shutdown
+    init: true
+    # Starts as root on purpose: the deployer process stats the mounted socket, joins its group and
+    # drops to uid 1000 before doing any work (src/lib/privileges.ts). The socket's group id is
+    # HOST-SPECIFIC (989/999/1001 native Linux, 0 in the Docker Desktop VM), so no DOCKER_GID probe
+    # is needed — the same file works on every node. NB_DEPLOYER_DROP_PRIVS=0 opts out.
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must point at the shared Postgres}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL must point at the shared Redis}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be identical on every host of the cluster}
+      DATABASE_POOL_MAX: ${DEPLOYER_DATABASE_POOL_MAX:-5}
+      DATABASE_STATEMENT_TIMEOUT_MS: ${DEPLOYER_DATABASE_STATEMENT_TIMEOUT_MS:-60000}
+      RELEASES_DIR: /data/releases
+      WORKSPACES_DIR: /data/workspaces
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?PUBLIC_BASE_URL must be the load balancer's public URL}
+      WORKER_HOST: ${NB_NODE_ADVERTISE_HOST:-worker}
+      # Path of the socket INSIDE this container; must equal the mount target below.
+      DOCKER_SOCKET: ${DOCKER_SOCKET:-/var/run/docker.sock}
+      # Base image every release image is built FROM; the sources are bundled in this image at
+      # APP_RUNTIME_SRC_DIR so the deployer can build it on demand when it is missing.
+      APP_RUNTIME_IMAGE: ${APP_RUNTIME_IMAGE:-nexbuild-app-runtime:1}
+      APP_RUNTIME_SRC_DIR: /opt/nexbuild/app-runtime-src
+      NB_BACKUPS_DIR: /data/releases/.backups
+      # Frozen contract name; must match the `runtime` network above.
+      PLATFORM_RUNTIME_NETWORK: ${PLATFORM_RUNTIME_NETWORK:-nexbuild_runtime}
+      # --- node identity (all four are per-host; see the header comment) ---
+      NB_NODE_ID: ${NB_NODE_ID:?NB_NODE_ID must be set and UNIQUE per host (the code default "default" makes every node claim the same row)}
+      NB_NODE_API_URL: ${NB_NODE_API_URL:?NB_NODE_API_URL must be the api base URL other hosts use for this node's apps/previews}
+      NB_NODE_DEPLOYER_URL: ${NB_NODE_DEPLOYER_URL:?NB_NODE_DEPLOYER_URL must be this node's deployer base URL as reachable from other hosts}
+      NB_NODE_CAPACITY: ${NB_NODE_CAPACITY:-}
+      NB_NODE_HEARTBEAT_MS: ${NB_NODE_HEARTBEAT_MS:-30000}
+      # Reconciler switch. The leader election over Redis (`nb:reconcile:leader:{NB_NODE_ID}`, value
+      # checked on every renew so a partitioned instance cannot steal the lease) now arbitrates two
+      # deployers sharing one Docker daemon, so this is NO LONGER the "set it or they delete each
+      # other's containers" switch it used to be. Keep it 1; set 0 only to explicitly stop this
+      # instance from repairing drift at all (a drain/maintenance instance), which also stops it from
+      # competing for the lease.
+      NB_RECONCILE_ENABLED: ${NB_RECONCILE_ENABLED:-1}
+      # Concurrent deployment operations. This is concurrency ACROSS deployments: the same deployment
+      # is still serialized by the in-process KeyedLock, and cross-node by the atomic
+      # `UPDATE nb_deployments SET node_id=... WHERE node_id IS NULL` claim. It used to be hardcoded
+      # to 1, which meant one 15-minute image build blocked every restart/stop/remove behind it.
+      # Ceiling: each lane holds ~1 pg connection (keep it <= DATABASE_POOL_MAX) and each concurrent
+      # BUILD peaks around 3x its context in RAM (collectFiles + tar padding + the buffer kept alive
+      # for the whole POST /build), so with the 1 GiB limit below stay at 2 unless you raise the
+      # memory limit too.
+      NB_DEPLOY_CONCURRENCY: ${NB_DEPLOY_CONCURRENCY:-2}
+      # Concurrent image BUILDS, gated separately from the above. A build holds its packed context in
+      # memory for the whole POST /build and peaks at roughly 3x the context size, so with the 1 GiB
+      # limit below the safe default is 1: lifecycle commands (start/stop/restart/remove/backup) still
+      # run at NB_DEPLOY_CONCURRENCY, only builds queue. Raise it together with DEPLOYER_MEMORY.
+      NB_BUILD_CONCURRENCY: ${NB_BUILD_CONCURRENCY:-1}
+      # Cap on one packed build context. The error message told operators to raise this variable long
+      # before anything parsed it; now it does. node_modules of a node-kind release lives in server/,
+      # which is what usually blows past the 128 MB default.
+      NB_BUILD_CONTEXT_MAX_BYTES: ${NB_BUILD_CONTEXT_MAX_BYTES:-134217728}
+      NB_RECONCILE_INTERVAL_MS: ${NB_RECONCILE_INTERVAL_MS:-30000}
+      # Throttle a permanently failing repair (bad image ref) instead of retrying every 30s forever.
+      NB_RECONCILE_MAX_FAILURES: ${NB_RECONCILE_MAX_FAILURES:-5}
+      NB_RECONCILE_BACKOFF_MS: ${NB_RECONCILE_BACKOFF_MS:-600000}
+      # App container defaults (20-deployment.md §2.3); the admin console can override per action.
+      NB_APP_CPUS: ${NB_APP_CPUS:-0.5}
+      NB_APP_MEMORY_MB: ${NB_APP_MEMORY_MB:-512}
+      NB_APP_PIDS_LIMIT: ${NB_APP_PIDS_LIMIT:-256}
+      # HOST path of the app data tree (absolute). Empty = derive it from this container's own
+      # /data/apps mount, which yields ${NB_DATA_ROOT}/apps on this host — the recommended setting,
+      # because a hardcoded ${PWD}-derived value changes with the directory compose was invoked from
+      # and then every deployment looks like a storage drift.
+      NB_APP_DATA_HOST_DIR: ${NB_APP_DATA_HOST_DIR:-}
+      NB_DEPLOYER_HTTP_PORT: "8090"
+      # Shared token for /internal/*. Both sides are implemented: this deployer validates it, and
+      # platform-server's client (src/lib/deployer.ts) sends `x-nb-internal-token` — including the
+      # per-node forNode() clients the admin resources/logs/app-data read-throughs use. If non-empty
+      # it MUST be identical on every host (control-plane api and all node deployers), or those three
+      # admin tabs answer 401. Leaving it empty is still fine: then 8090 is protected by the network
+      # layer only (loopback bind by default, firewall/VPC when NB_DEPLOYER_BIND_IP is changed).
+      NB_INTERNAL_TOKEN: ${NB_INTERNAL_TOKEN:-}
+      # Same object store the worker uploads to; see the worker block for why a cluster cannot run
+      # without it.
+      NB_OBJECT_STORE_ENDPOINT: ${NB_OBJECT_STORE_ENDPOINT:-}
+      NB_OBJECT_STORE_BUCKET: ${NB_OBJECT_STORE_BUCKET:-}
+      NB_OBJECT_STORE_REGION: ${NB_OBJECT_STORE_REGION:-us-east-1}
+      NB_OBJECT_STORE_ACCESS_KEY: ${NB_OBJECT_STORE_ACCESS_KEY:-}
+      NB_OBJECT_STORE_SECRET_KEY: ${NB_OBJECT_STORE_SECRET_KEY:-}
+      NB_OBJECT_STORE_PATH_STYLE: ${NB_OBJECT_STORE_PATH_STYLE:-1}
+      NB_OBJECT_STORE_PREFIX: ${NB_OBJECT_STORE_PREFIX:-nexbuild}
+      # --- optional image registry ---
+      # When set, every image this deployer builds (base runtime + release images) is tagged and
+      # pushed to it (best effort: a push failure logs a warning and never fails the deploy), and a
+      # missing local image is pulled from it BEFORE falling back to fetching the artifact and
+      # rebuilding. This is what lets a replacement node restore published apps in one pull, and it
+      # seeds nexbuild-app-runtime:1 for new nodes instead of rebuilding it from source per host
+      # (README §8-4). Empty = disabled: images live only on the daemon that built them.
+      # URL takes NO scheme (registry.example.com:5000 or registry.example.com/nexbuild); credentials
+      # are optional — empty username means the daemon's own docker login (config.json) or anonymous.
+      NB_REGISTRY_URL: ${NB_REGISTRY_URL:-}
+      NB_REGISTRY_USERNAME: ${NB_REGISTRY_USERNAME:-}
+      NB_REGISTRY_PASSWORD: ${NB_REGISTRY_PASSWORD:-}
+    volumes:
+      # The ONLY docker socket mount in the platform. The SOURCE is overridable because the socket is
+      # not at /var/run/docker.sock everywhere: rootless docker uses $XDG_RUNTIME_DIR/docker.sock and
+      # Colima/OrbStack/Rancher Desktop each expose their own path. Override DOCKER_SOCKET_HOST
+      # (daemon-side path) together with DOCKER_SOCKET (where it lands in this container).
+      - ${DOCKER_SOCKET_HOST:-/var/run/docker.sock}:${DOCKER_SOCKET:-/var/run/docker.sock}
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/releases:/data/releases
+      # App data tree: each project's directory here is bind-mounted into its app container at /data
+      # (no docker volumes anywhere in this platform).
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/apps:/data/apps
+      # Read-only: the deployer reads release artifacts, never writes the workspace tree.
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/workspaces:/data/workspaces:ro
+    # runtime: the deployer inspects app containers and (for the data tabs) may run a read-only helper
+    # container attached to it; node: egress + the published 8090 below.
+    networks: [node, runtime]
+    ports:
+      # Read-through API for the control plane's admin tabs (resources/logs/app data). Loopback by
+      # DEFAULT: it can read application data files, so exposing it is a deliberate act. To let the
+      # control plane reach it, set NB_DEPLOYER_BIND_IP to this node's private IP, firewall 8090 to
+      # exactly the control-plane hosts, and set NB_INTERNAL_TOKEN (the api client sends it, but it
+      # travels plain HTTP — the firewall stays the real boundary), then use the same URL as
+      # NB_NODE_DEPLOYER_URL / DEPLOYER_INTERNAL_URL. Leaving it on loopback costs you only those
+      # three admin tabs.
+      - "${NB_DEPLOYER_BIND_IP:-127.0.0.1}:${NB_DEPLOYER_HOST_PORT:-8090}:8090"
+    depends_on:
+      permissions:
+        condition: service_completed_successfully
+      # The base runtime image must exist before the first release image is built.
+      app-runtime:
+        condition: service_completed_successfully
+    # Heartbeat file written every 30s. An unreachable Docker socket fails startup fast, so a red
+    # healthcheck here is almost always a missing socket mount or a non-root startup without the
+    # socket group granted (see deploy/README.md §9).
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(require('fs').existsSync('/tmp/nb-deployer-alive') ? 0 : 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: ${DEPLOYER_CPUS:-1}
+          # Headroom matters here: a fetched artifact tar is streamed to /tmp (up to ~128 MB with
+          # server/node_modules) and the build context that follows is held in memory.
+          memory: ${DEPLOYER_MEMORY:-1g}
+    logging: *default-logging
+    restart: unless-stopped
+
+  # Base runtime image for published apps (nexbuild-app-runtime:1), built as a one-shot "image
+  # builder" service exactly like `permissions`: `up -d --build` builds and runs it, it exits 0
+  # immediately, and the deployer waits for it. Every node needs its own copy of this image. Without
+  # NB_REGISTRY_URL it is rebuilt from source on each host (README §8-4); with a registry configured
+  # the deployer can also pull it when missing (and the first node that builds it pushes it), so this
+  # service mainly seeds the very first node — keep it either way, it is a no-op once the image exists.
+  app-runtime:
+    image: ${APP_RUNTIME_IMAGE:-nexbuild-app-runtime:1}
+    build:
+      # deploy/ — app-runtime.Dockerfile COPYs app-runtime/serve.mjs relative to it.
+      context: ..
+      dockerfile: app-runtime.Dockerfile
+    entrypoint: ["node", "-e", "console.log('nexbuild-app-runtime ready')"]
+    network_mode: "none"
+    restart: "no"
+    logging: *default-logging

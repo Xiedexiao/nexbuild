@@ -1,0 +1,99 @@
+# NexBuild generation worker image (platform-worker) — the sandbox boundary for
+# generated apps: node toolchain + git + ripgrep; no docker socket is mounted.
+# Build context is the repo root:
+#   docker build -f deploy/Dockerfile.worker -t nexbuild-worker .
+#
+# Layers up to the pi-chain RUN are byte-identical to Dockerfile.api, so building
+# both images shares the BuildKit cache (npm ci + pi chain run once).
+# The pi chain produces packages/coding-agent/dist/bundle/cli.js (PI_CLI_PATH),
+# which the worker spawns per session via RpcClient; PLATFORM_EXT_PATH points at
+# packages/platform-worker/src/platform-ext.ts (copied into the image as source).
+
+FROM node:24-bookworm-slim
+WORKDIR /app
+
+# --chown: repo files may be mode 600 on the host; USER node must be able to read
+# them at runtime (e.g. packages/platform-worker/src/platform-ext.ts).
+COPY --chown=node:node . .
+
+# NODE_ENV must NOT be set before npm ci: npm omits devDependencies when
+# NODE_ENV=production, and the build needs them (tsgo, esbuild). Set for runtime below.
+# --registry (CN mirror, build time only): per-command flag, cannot leak into the runtime image;
+# npm 11's default replace-registry-host=npmjs rewrites lockfile `resolved` URLs pointing at
+# registry.npmjs.org to this path-compatible mirror. Remove for non-CN builds. This RUN line is
+# byte-identical to Dockerfile.api / Dockerfile.web so the npm ci layer stays shared via cache.
+RUN npm ci --ignore-scripts --registry=https://registry.npmmirror.com
+
+# build:offline reuses the committed catalog instead of refetching models.dev / openrouter.ai /
+# NVIDIA / Vercel Gateway — build hosts with TLS interception or blocked egress (e.g. corporate
+# MITM proxies) must not fail the image build. It also avoids renaming the catalog directory
+# across OverlayFS image layers, which fails with EXDEV inside Docker builds. This RUN line must
+# stay byte-identical to Dockerfile.api so the pi-chain layer stays shared via cache.
+RUN npm run build:offline \
+	&& npm run build --workspace @nexbuild/platform-shared
+
+# CN acceleration (build time only): point apt at the TUNA mirror. The base image is
+# node:24-bookworm-slim = Debian 12 bookworm, whose only live apt sources live in the deb822 file
+# /etc/apt/sources.list.d/debian.sources (verified: /etc/apt/sources.list does not exist); replacing
+# just the host keeps the http:// scheme and covers both the debian and debian-security stanzas.
+# Remove this RUN for non-CN builds; mirrors.aliyun.com is a drop-in alternative.
+RUN sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources
+
+# Tooling used by the pi engine and by generated apps inside this sandbox.
+# procps: ps/kill for the spawned process trees (preview/publish pipelines).
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends \
+		git \
+		ripgrep \
+		ca-certificates \
+		procps \
+	&& rm -rf /var/lib/apt/lists/*
+
+# Playwright browsers for the preview smoke check (src/preview/smoke.ts). npm ci above runs with
+# --ignore-scripts, so playwright's postinstall browser download never ran — the browser must be
+# installed explicitly here. --with-deps also pulls the chromium OS libraries via apt.
+# PLAYWRIGHT_BROWSERS_PATH is pinned to an image-local path: installing as root would otherwise
+# drop the binaries into /root/.cache, invisible to the non-root runtime USER below.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+# CN acceleration: redirect the playwright CLI's browser binary download to npmmirror's official
+# binary mirror via PLAYWRIGHT_DOWNLOAD_HOST (env supported by the playwright CLI). Build-time
+# only — nothing downloads browsers at runtime. Remove this ENV for non-CN builds.
+ENV PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright
+RUN npx playwright install --with-deps chromium \
+	&& rm -rf /var/lib/apt/lists/*
+
+RUN npm run build --workspace @nexbuild/platform-worker
+
+# Pi community extensions preinstalled for the engine sandbox (pinned exact versions; treat as
+# reviewed external deps). Installed into ONE tree so a single npm layer carries all five and the
+# engine loads them via repeated `-e /opt/pi-packages/node_modules/<pkg>` (rpc-driver.ts).
+# --ignore-scripts: third-party postinstall scripts never run in the image build; extensions that
+# need a browser resolve the preinstalled playwright chromium at runtime (PLAYWRIGHT_BROWSERS_PATH).
+# Versions pinned 2026-09-24 (latest at integration time); bump deliberately, never blindly.
+# pi-subagents and pi-agent-browser-native are intentionally not loaded by default: the pinned
+# Pi 0.85.1 runtime is incompatible with their current session-manager API. Operators may opt in
+# through PLATFORM_EXTENSIONS after upgrading and testing the matching Pi extension versions.
+RUN mkdir -p /opt/pi-packages \
+	&& cd /opt/pi-packages \
+	&& npm init -y \
+	&& npm install --ignore-scripts --registry=https://registry.npmmirror.com \
+		pi-web-access@0.31.0 \
+		pi-subagents@0.71.0 \
+		pi-mcp-adapter@2.37.0 \
+		pi-agent-browser-native@0.7.1 \
+		pi-rewind@0.5.0 \
+	&& chown -R node:node /opt/pi-packages
+
+ENV NODE_ENV=production
+
+# CN acceleration (runtime): the preview/publish pipelines run `npm install` INSIDE this container
+# (preview: backend/frontend deps before spawning dev servers; publish: the artifact's server dir).
+# Without a registry override they hit registry.npmjs.org directly — unusably slow from CN hosts,
+# which shows up as previews stuck in "starting" for minutes. sanitizeEnv keeps NPM_CONFIG_* for
+# children, so this reaches every npm child. Remove for non-CN builds.
+ENV NPM_CONFIG_REGISTRY=https://registry.npmmirror.com
+
+# Security baseline (00-architecture.md §10): non-root; writes are confined to
+# /data/workspaces, /data/releases (chowned by the compose `permissions` service) and /tmp.
+USER node
+CMD ["node", "packages/platform-worker/dist/index.js"]

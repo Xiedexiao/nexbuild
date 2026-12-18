@@ -1,0 +1,13 @@
+{
+	"name": "@nexbuild/platform-eval",
+	"version": "0.0.1",
+	"private": true,
+	"description": "NexBuild generation-quality eval harness (RSI flywheel): seed cases, case runner and paired baseline/candidate comparison",
+	"type": "module",
+	"scripts": {
+		"test": "vitest --run --root ../.. --config packages/platform-eval/vitest.config.ts packages/platform-eval/test"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	}
+}

@@ -1,0 +1,47 @@
+# Build context = repo root. Keep images reproducible and lean:
+# never copy VCS metadata, installed dependencies, build outputs or local runtime data.
+.git
+**/node_modules
+**/dist
+**/dist-chrome
+**/dist-firefox
+**/.artifacts
+**/*.tsbuildinfo
+**/coverage
+.nyc_output
+packages/coding-agent/binaries
+packages/evals
+
+# The model catalog (packages/ai/src/providers/data) is COMMITTED and the image build reuses
+# it verbatim (PI_AI_ALLOW_OFFLINE_MODELS=1, see deploy/Dockerfile.{api,worker}) — it must be
+# in the build context. Only the generator's transient staging dirs stay out.
+packages/ai/src/providers/.model-generation-*
+
+# env files and local runtime data (scripts/dev-platform.sh uses .data/)
+.env
+**/.env
+**/.env.local
+deploy/.env
+data
+.data
+# host bind-mount data dirs of deploy/docker-compose.yml (pgdata/redisdata are owned by the
+# container uids, so a root-context build cannot even read them: "error from sender: permission
+# denied" aborts every api/worker/web/deployer build)
+deploy/data
+deploy/data/**
+
+# logs, editor and OS noise
+*.log
+**/*.swp
+.DS_Store
+.vscode
+.zed
+.idea
+.claude
+.opencode
+.pi
+
+# docs / specs not needed inside images
+specs
+docs
+test-results

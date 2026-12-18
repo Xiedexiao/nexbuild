@@ -1,0 +1,41 @@
+# Local development infrastructure only: postgres + redis with 127.0.0.1-bound ports.
+# Start with:  scripts/dev-up.sh    (or: docker compose -f deploy/docker-compose.infra.yml up -d)
+# Stop with:   scripts/dev-infra-down.sh
+# api/worker/web then run directly on the host (see deploy/README.md "本机开发").
+# Data uses the same host bind mounts as the full stack (deploy/data/{pgdata,redisdata}) — no named
+# volumes, so `docker compose down -v` has nothing to delete and `rm -rf deploy/data` is the reset.
+# NOTE: this file shares those directories with docker-compose.yml, so never run both stacks at the
+# same time (postgres would open the same PGDATA twice).
+name: nexbuild-infra
+
+services:
+   postgres:
+      image: postgres:16-alpine
+      environment:
+         POSTGRES_USER: ${POSTGRES_USER:-nexbuild}
+         POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexbuild}
+         POSTGRES_DB: ${POSTGRES_DB:-nexbuild}
+      volumes:
+         - ./data/pgdata:/var/lib/postgresql/data
+      ports:
+         - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+      healthcheck:
+         test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nexbuild} -d ${POSTGRES_DB:-nexbuild}"]
+         interval: 5s
+         timeout: 3s
+         retries: 12
+      restart: unless-stopped
+
+   redis:
+      image: redis:7-alpine
+      command: ["redis-server", "--appendonly", "yes"]
+      volumes:
+         - ./data/redisdata:/data
+      ports:
+         - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+      healthcheck:
+         test: ["CMD", "redis-cli", "ping"]
+         interval: 5s
+         timeout: 3s
+         retries: 12
+      restart: unless-stopped

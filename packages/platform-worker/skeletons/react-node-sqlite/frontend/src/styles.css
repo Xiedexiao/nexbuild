@@ -1,0 +1,252 @@
+/* NexBuild 骨架前端设计起点：设计 tokens + 页面骨架类。
+   下面的 tokens 只是**默认起点**，不是成品风格：每个项目应按自身领域/受众改写调色板/字体/圆角/阴影
+   （参考平台 skills better-colors/typography/layout），再让所有页面复用改写后的 tokens 与类，
+   不要写死颜色/字号/间距（antd 主题在 src/main.tsx 同步配置）。 */
+
+:root {
+    --app-bg: #f6f7f9;
+    --app-surface: #ffffff;
+    --app-border: #e5e7eb;
+    --app-border-soft: #eef0f3;
+    --app-text-1: #1f2329;
+    --app-text-2: #4b5563;
+    --app-text-3: #8a919b;
+    --app-accent: #0070f3;
+    --app-accent-weak: rgba(0, 112, 243, 0.08);
+    --app-success: #15803d;
+    --app-success-weak: #e9f7ef;
+    --app-warning: #b45309;
+    --app-warning-weak: #fdf3e3;
+    --app-danger: #dc2626;
+    --app-danger-weak: #fef2f2;
+    --app-radius: 10px;
+    --app-shadow: 0 1px 2px rgba(16, 24, 40, 0.06);
+    --app-font: "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+        "Helvetica Neue", Arial, sans-serif;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    background: var(--app-bg);
+    color: var(--app-text-1);
+    font-family: var(--app-font);
+    font-size: 14px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+}
+
+/* ---------- 应用外壳 ---------- */
+.app-sider {
+    border-right: 1px solid var(--app-border-soft);
+}
+
+.app-sider .ant-menu {
+    border-inline-end: 0 !important;
+}
+
+.app-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 18px 20px 10px;
+}
+
+.app-brand-dot {
+    width: 18px;
+    height: 18px;
+    flex: 0 0 auto;
+    display: inline-block;
+    border-radius: 5px;
+    background: var(--app-accent);
+}
+
+.app-brand-name {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+}
+
+.app-content {
+    padding: 24px;
+}
+
+/* ---------- 页面骨架 ---------- */
+.page {
+    width: 100%;
+    max-width: 1200px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.page-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
+.page-header-copy {
+    min-width: 0;
+}
+
+.page-title {
+    margin: 0 0 4px;
+    color: var(--app-text-1);
+    font-size: 20px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    line-height: 1.3;
+}
+
+.page-desc {
+    margin: 0;
+    color: var(--app-text-3);
+    font-size: 13px;
+}
+
+.page-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
+/* ---------- 卡片与内容块 ---------- */
+.page-card {
+    padding: 18px 20px;
+    border: 1px solid var(--app-border-soft);
+    border-radius: var(--app-radius);
+    background: var(--app-surface);
+    box-shadow: var(--app-shadow);
+}
+
+.page-card.table-card {
+    padding: 4px 12px 12px;
+}
+
+.card-title {
+    margin: 0 0 8px;
+    color: var(--app-text-1);
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.card-text {
+    margin: 0 0 8px;
+    color: var(--app-text-2);
+    font-size: 13px;
+    line-height: 1.7;
+}
+
+.card-text:last-child {
+    margin-bottom: 0;
+}
+
+.card-text.muted {
+    color: var(--app-text-3);
+}
+
+/* ---------- 统计卡 ---------- */
+.stat-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.stat-card {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 16px 18px;
+    border: 1px solid var(--app-border-soft);
+    border-radius: var(--app-radius);
+    background: var(--app-surface);
+    box-shadow: var(--app-shadow);
+}
+
+.stat-icon {
+    width: 38px;
+    height: 38px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 10px;
+    font-size: 18px;
+}
+
+.stat-icon.accent {
+    color: var(--app-accent);
+    background: var(--app-accent-weak);
+}
+
+.stat-icon.warning {
+    color: var(--app-warning);
+    background: var(--app-warning-weak);
+}
+
+.stat-icon.success {
+    color: var(--app-success);
+    background: var(--app-success-weak);
+}
+
+.stat-body {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.stat-label {
+    color: var(--app-text-3);
+    font-size: 12px;
+}
+
+.stat-value {
+    color: var(--app-text-1);
+    font-size: 22px;
+    font-weight: 650;
+    line-height: 1.25;
+    font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 表格与表单打磨 ---------- */
+.page .ant-table {
+    font-size: 13px;
+}
+
+.page .ant-table-thead>tr>th {
+    background: #fafbfc;
+    color: var(--app-text-2);
+    font-weight: 600;
+}
+
+.page .ant-table-tbody>tr>td {
+    color: var(--app-text-1);
+}
+
+/* ---------- 响应式 ---------- */
+@media (max-width: 768px) {
+    .app-content {
+        padding: 16px;
+    }
+
+    .stat-grid {
+        grid-template-columns: 1fr;
+    }
+}

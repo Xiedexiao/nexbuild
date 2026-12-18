@@ -1,0 +1,13 @@
+-- Custom migration: workspace placement.
+--
+-- nb_projects.node_id records WHICH node's local disk currently holds this project's workspace —
+-- i.e. the node that last ran a generation turn for it. A workspace is a plain directory on a worker
+-- node, and the api reads it in three places (GET /projects/:id/files, the workspace branch of
+-- /data/*, and the /export ZIP). A control-plane replica that does not mount every node's disk
+-- cannot serve those, so it forwards them to the owning node's api, which mounts workspaces
+-- read-only and already implements all three routes. This is the same mechanism /apps uses
+-- (nb_deploy_nodes.api_url plus "my own node id means serve locally"), so no new endpoint is needed.
+--
+-- NULL means unplaced: no turn has run since this column existed. The api then serves from its own
+-- WORKSPACES_DIR, which is the single-host behaviour — existing installs are unaffected.
+ALTER TABLE "nb_projects" ADD COLUMN IF NOT EXISTS "node_id" text;

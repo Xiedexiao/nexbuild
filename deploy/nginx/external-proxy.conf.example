@@ -1,0 +1,107 @@
+# NexBuild 外部反向代理配置示例（放在平台宿主机之外的另一台服务器上）。
+#
+# 拓扑（deploy/docker-compose.yml 单端口收敛现状为基线）：
+#   browser ──https──> 外部 nginx（本文件）──http──> 平台宿主机:WEB_PORT(默认 3100, web 容器 nginx)
+#
+# 平台前端用相对 base（vite "./"）+ hash 路由构建，产物天然前缀无关：所有资源/API/
+# iframe/链接都以相对当前文档解析，浏览器自动补上任意挂载前缀。因此外部 nginx 无论把
+# 平台挂到根路径（location /）还是任意子路径（location /nexbuild/ 剥前缀转发）都无需
+# 平台侧任何配置，也无需按路径拆分、无需改写响应。平台功能依赖本文件的三件事：
+#   1) 透传 Host / X-Real-IP / X-Forwarded-For / X-Forwarded-Proto（限流按真实客户端 IP 分桶、审计）；
+#   2) WebSocket 升级透传（预览 vite HMR：wss(s)://<域名>/preview/{id}/，同源相对连接）；
+#   3) 关闭缓冲 + 足够长的读超时（SSE 事件流：/api/v1/conversations/{id}/events）。
+#
+# 子路径挂载（example.com/nexbuild/ → 平台 /）见文末「子路径模式」段：平台侧零配置，
+# 只需 location 带前缀、proxy_pass 末尾带 "/" 剥前缀转发即可（详见 deploy/README.md §13）。
+#
+# 部署：复制到外部 nginx 的 conf.d/（或 sites-available + 软链）后 nginx -t && nginx -s reload。
+
+# WebSocket 升级映射：带 Upgrade 头时透传 "upgrade"，普通请求发 "close"
+# （与 deploy/nginx/web.conf 内部 nginx 的同名 map 保持一致）。
+map $http_upgrade $connection_upgrade {
+	default upgrade;
+	""      close;
+}
+
+server {
+	# 纯 http 示例；https 由外部 nginx 终结时改成 listen 443 ssl 并补 ssl_certificate 两行
+	# （证书只在本机管理，平台侧无需任何改动）。
+	listen 80;
+	server_name build.example.com;
+
+	# 与平台内部 nginx（deploy/nginx/web.conf）对齐的指令：
+	#   - client_max_body_size 32m：对齐 api 消息附图路由的 bodyLimit（web.conf 同值）。
+	#   - 读/写超时 3600s：SSE 事件流与长时间生成请求都靠它（web.conf 同值）。
+	client_max_body_size 32m;
+	proxy_read_timeout 3600s;
+	proxy_send_timeout 3600s;
+
+	# SSE（/api/v1/.../events）与预览流式响应必须逐字节透传，不缓冲、不缓存。
+	# 说明：对无 Upgrade 头的普通/SSE 请求，$connection_upgrade 为 "close"，每个请求
+	# 独立建连——SSE 长连接不受影响；若想为 /api 保留 keepalive 复用，可像 web.conf
+	# 的 /api/ 段那样为该路径单独设置 proxy_set_header Connection "";。
+	proxy_buffering off;
+	proxy_cache off;
+	proxy_http_version 1.1;
+
+	location / {
+		# 平台服务器上 web 容器的唯一对外端口（deploy/.env 的 WEB_PORT，默认 3100）。
+		proxy_pass http://平台服务器IP:3100;
+
+		# 关键透传头（缺一不可）：
+		#   Host             —— 平台按域名提供站点，原样传递；
+		#   X-Real-IP        —— 直连客户端地址（记录/排障用）；
+		#   X-Forwarded-For  —— 代理链（web.conf 内部 nginx 会继续追加）；
+		#   X-Forwarded-Proto —— 告知 api 客户端侧协议。
+		proxy_set_header Host $host;
+		proxy_set_header X-Real-IP $remote_addr;
+		proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+		proxy_set_header X-Forwarded-Proto $scheme;
+
+		# WebSocket 升级透传（vite HMR 等长连接依赖）。
+		proxy_set_header Upgrade $http_upgrade;
+		proxy_set_header Connection $connection_upgrade;
+	}
+
+	# 不要在外部 nginx 添加 X-Frame-Options 或 CSP frame-ancestors：
+	# 平台预览依赖同源 iframe（内部 nginx 已对 /preview/ 设置 frame-ancestors 'self'），
+	# 外层再加限制会破坏预览；安全响应头由平台自身与内部 nginx 负责。
+
+	# 日志按需开启（示例）：
+	# access_log /var/log/nginx/nexbuild.access.log;
+	# error_log  /var/log/nginx/nexbuild.error.log warn;
+}
+
+# ===========================================================================
+# 子路径模式（可选，与上方根路径模式二选一）：把 example.com/nexbuild/ 挂载到平台根路径。
+#
+# 平台侧零配置：前端产物相对 base + hash 路由，天然前缀无关，不需要设任何环境变量、
+# 不需要重启/重建平台容器。外部只需剥前缀转发——
+#   location 带前缀 /nexbuild/，proxy_pass 末尾带 "/" → nginx 剥掉 /nexbuild 前缀，
+#   平台内部看到的仍是根路径，服务端/内部 nginx 零改动。
+#
+# 两个使用注意：
+#   1. 访问入口必须带尾斜杠（example.com/nexbuild/，非 /nexbuild）——相对资源解析以
+#      文档所在目录为 base，缺尾斜杠会让浏览器把 /nexbuild 当文件名，资源 base 退回
+#      根路径。下方 location = /nexbuild 的 301 正是为此兜底。
+#   2. URL 形态为 /前缀/#/路由（hash 路由）：如 example.com/nexbuild/#/apps/foo。
+#      hash 段不发给服务器，刷新/深链都落在同一静态文档上，反代无需为重写路由做任何配置。
+#
+# 通用指令（client_max_body_size、超时、buffering off、透传头）与根路径模式相同，
+# 放在同一个 server 块内即可。
+#
+# location = /nexbuild {
+# 	return 301 /nexbuild/;
+# }
+# location /nexbuild/ {
+# 	proxy_pass http://平台服务器IP:3100/;   # 末尾斜杠是剥前缀的关键，不能省
+# 	proxy_set_header Host $host;
+# 	proxy_set_header X-Real-IP $remote_addr;
+# 	proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+# 	proxy_set_header X-Forwarded-Proto $scheme;
+# 	proxy_set_header Upgrade $http_upgrade;
+# 	proxy_set_header Connection $connection_upgrade;
+# }
+#
+# 说明：生成应用的 /apps/{slug}/ 链接由前端相对派生，自动落在同一前缀内；更换前缀只需改
+# 外部 nginx 的 location 值并 reload，平台镜像与容器完全不用动。

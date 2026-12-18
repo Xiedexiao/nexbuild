@@ -1,0 +1,193 @@
+/* Admin console — neutral, data-first surfaces built on the shared NexBuild tokens. */
+
+.nb-admin-layout {
+	height: 100vh;
+	height: 100dvh;
+	overflow: hidden;
+	background: var(--nb-page-bg);
+}
+
+.nb-admin-sider {
+	border-right: 1px solid var(--nb-border-soft);
+	background: var(--nb-card-bg) !important;
+}
+
+.nb-admin-brand {
+	height: 60px;
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 0 20px;
+	overflow: hidden;
+	border-bottom: 1px solid var(--nb-border-soft);
+	color: var(--nb-text-1);
+	font-size: 15px;
+	font-weight: 600;
+	letter-spacing: -0.01em;
+	white-space: nowrap;
+}
+
+.nb-admin-sider .ant-layout-sider-trigger {
+	border-top: 1px solid var(--nb-border-soft);
+}
+
+.nb-admin-sider .ant-menu {
+	padding: 12px 8px;
+	border-inline-end: 0 !important;
+	background: transparent !important;
+}
+
+.nb-admin-sider .ant-menu-item-group-title {
+	padding: 18px 12px 6px;
+	color: var(--nb-text-3);
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: 0.06em;
+}
+
+.nb-admin-sider .ant-menu-item {
+	height: 38px;
+	line-height: 38px;
+	margin-block: 2px;
+}
+
+.nb-admin-header {
+	height: 60px;
+	padding-inline: 24px;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 16px;
+	border-bottom: 1px solid var(--nb-border-soft);
+	background: var(--nb-header-bg);
+}
+
+.nb-admin-header .ant-typography {
+	white-space: nowrap;
+}
+
+.nb-admin-header-actions {
+	flex: 0 0 auto;
+}
+
+.nb-admin-content {
+	padding: 24px;
+	overflow: auto;
+	background: var(--nb-page-bg);
+}
+
+.nb-admin-content .ant-card {
+	border-color: var(--nb-border-soft);
+	box-shadow: var(--nb-shadow-card);
+}
+
+.nb-admin-content .ant-card-head {
+	border-bottom-color: var(--nb-border-soft);
+}
+
+.nb-admin-content .ant-table-wrapper {
+	border-color: var(--nb-border-soft);
+}
+
+.nb-admin-content .ant-table-thead>tr>th {
+	font-size: 12px;
+	font-weight: 600;
+}
+
+.nb-admin-content .ant-form-item-label>label {
+	font-weight: 500;
+}
+
+.nb-admin-content .ant-statistic-title {
+	margin-bottom: 6px;
+}
+
+.nb-admin-content .ant-statistic-content {
+	font-weight: 600;
+	letter-spacing: -0.025em;
+}
+
+.nb-admin-stat {
+	display: flex;
+	align-items: flex-start;
+	gap: 12px;
+}
+
+.nb-admin-stat-icon {
+	width: 36px;
+	height: 36px;
+	flex: 0 0 36px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	border: 1px solid var(--nb-accent-border);
+	border-radius: 9px;
+	background: var(--nb-accent-wash);
+	color: var(--nb-accent);
+	font-size: 16px;
+}
+
+.nb-admin-stat-icon.violet,
+.nb-admin-stat-icon.cyan,
+.nb-admin-stat-icon.green,
+.nb-admin-stat-icon.amber,
+.nb-admin-stat-icon.red {
+	background: var(--nb-accent-wash);
+	color: var(--nb-accent);
+	box-shadow: none;
+}
+
+.nb-admin-stat-body {
+	min-width: 0;
+}
+
+.nb-admin-sider .ant-layout-sider-children {
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	overflow: hidden;
+}
+
+.nb-admin-sider-scroll {
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+}
+
+@media (max-width: 767px) {
+	.nb-admin-header {
+		padding-inline: 14px;
+		gap: 8px;
+	}
+
+	.nb-admin-content {
+		padding: 16px;
+	}
+
+	.nb-admin-user-name {
+		display: none;
+	}
+
+	.nb-admin-header-actions .ant-btn {
+		padding-inline: 8px;
+	}
+}
+
+@media (max-width: 520px) {
+	.nb-admin-header {
+		padding-inline: 10px;
+	}
+
+	.nb-admin-content {
+		padding: 12px;
+	}
+
+	.nb-admin-header-actions .ant-btn span:not(.anticon) {
+		display: none;
+	}
+
+	.nb-admin-header-actions .ant-btn {
+		width: 32px;
+		padding: 0;
+	}
+}

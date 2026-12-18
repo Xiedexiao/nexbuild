@@ -1,0 +1,24 @@
+{
+	"compilerOptions": {
+		"target": "ES2022",
+		"lib": ["ES2022", "DOM", "DOM.Iterable"],
+		"module": "ESNext",
+		"moduleResolution": "bundler",
+		"jsx": "react-jsx",
+		"strict": true,
+		"noEmit": true,
+		"esModuleInterop": true,
+		"skipLibCheck": true,
+		"forceConsistentCasingInFileNames": true,
+		"resolveJsonModule": true,
+		"isolatedModules": true,
+		"useDefineForClassFields": true,
+		"allowImportingTsExtensions": true,
+		"types": ["vite/client"],
+		"paths": {
+			"@nexbuild/platform-shared": ["../platform-shared/src/index.ts"],
+			"@nexbuild/platform-shared/schema": ["../platform-shared/src/schema.ts"]
+		}
+	},
+	"include": ["src", "vite.config.ts"]
+}

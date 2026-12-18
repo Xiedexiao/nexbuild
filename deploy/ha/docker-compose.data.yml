@@ -1,0 +1,171 @@
+name: nexbuild-ha-data
+
+# OPTIONAL data-layer stack: one Postgres + one Redis for a cluster that has no managed database.
+# Everything else in deploy/ha/ treats these two as EXTERNAL services reached over DATABASE_URL /
+# REDIS_URL, so you can just as well point those URLs at RDS/Aurora/Cloud SQL and
+# ElastiCache/MemoryStore and never use this file.
+#
+# READ THIS BEFORE YOU RELY ON IT — what this file is NOT:
+#
+# 1. It is NOT a highly available database, and no pure-compose file can be. Two concrete blockers:
+#    - Postgres streaming replication needs a bootstrap step compose cannot express. The official
+#      image runs initdb whenever PGDATA is empty, so a second "replica" service started from an empty
+#      bind mount silently becomes an INDEPENDENT PRIMARY with its own empty database — not a replica.
+#      Real replication needs pg_basebackup (or a prepared PGDATA + standby.signal + primary_conninfo),
+#      a replication role, pg_hba rules for the replication connection, and a promotion decision that
+#      belongs to an external agent (patroni/repmgr/managed failover), not to `restart: unless-stopped`.
+#      Shipping that as compose YAML plus a shell entrypoint would be a file that looks like HA and
+#      fails at the worst possible moment, so it is deliberately not here.
+#    - Redis Sentinel is unusable by this platform without code changes. All three services connect
+#      with `new Redis(REDIS_URL)` — a single URL — and ioredis only speaks Sentinel through the
+#      `sentinels`/`name` options, which a URL string cannot carry. Three sentinels would elect a
+#      master that nobody talks to. Redis HA therefore has to present ONE stable endpoint: a managed
+#      primary endpoint, or a VIP / L4 proxy (keepalived+haproxy, cloud NLB) in front of a replica set.
+#
+# 2. What it IS: a correctly configured single-instance data host — the minimum that a multi-node
+#    NexBuild cluster can run on, with the knobs that matter for the platform (connection budget,
+#    noeviction for BullMQ, AOF, loopback-by-default publishing) already set and explained.
+#    Production recommendation: managed Postgres/Redis with their own HA, or an existing in-house
+#    solution. Treat this file as a starting point for a staging cluster or a small deployment that
+#    accepts "database host down = platform down" (the worker nodes keep running published apps;
+#    logins, generation and publishing stop).
+#
+# Data lives in host bind mounts under ${NB_DATA_ROOT} (default /var/lib/nexbuild), like the rest of
+# this platform: no named volumes, so a reset is `rm -rf` and a backup is a directory copy. Keep
+# NB_DATA_ROOT OUTSIDE the repository — see the note in docker-compose.control.yml.
+
+# json-file log rotation for every service (20 MB x 3 files).
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+networks:
+  data:
+    name: nexbuild_ha_data
+    driver: bridge
+    ipam:
+      config:
+        # Pinned like every other network in this project: a subnet that moves between restarts cannot
+        # be allowlisted in the platform hosts' firewalls.
+        - subnet: ${NB_DATA_SUBNET:-172.31.245.0/24}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    # Tuning is passed on the command line instead of a mounted postgresql.conf: the image's own
+    # entrypoint stays in charge of initdb/permissions, and every knob stays visible in this file.
+    command:
+      - postgres
+      # THE NUMBER THAT CAPS THE CLUSTER. Server-side connections in use =
+      #   API_REPLICAS x DATABASE_POOL_MAX
+      # + nodes x (WORKER_DATABASE_POOL_MAX + DEPLOYER_DATABASE_POOL_MAX)
+      # + superuser/monitoring slack (keep >= 5 free: `superuser_reserved_connections` is 3).
+      # Exceeding it does not degrade gracefully — new connections get "FATAL: sorry, too many
+      # clients already" and replicas start failing readiness. Past ~200 total clients, put pgbouncer
+      # in transaction-pooling mode in front and point DATABASE_URL at it instead of raising this
+      # further (each backend is a process with its own memory).
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-200}
+      # ~25% of this host's RAM is the usual starting point; the image default (128MB) is sized for a
+      # container, not a shared cluster database.
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-1GB}
+      # Per-sort/per-hash budget, and it is per NODE of a plan per connection: 200 clients x 4MB x
+      # several nodes can exhaust RAM long before max_connections does. Keep it modest.
+      - -c
+      - work_mem=${POSTGRES_WORK_MEM:-4MB}
+      # Slow-query log. /metrics only tells you the pool is saturating (nb_pg_pool{state="waiting"});
+      # this tells you which statement caused it. -1 disables.
+      - -c
+      - log_min_duration_statement=${POSTGRES_SLOW_QUERY_MS:-1000}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nexbuild}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set — this host is reachable from other machines}
+      POSTGRES_DB: ${POSTGRES_DB:-nexbuild}
+    volumes:
+      # The official entrypoint chowns PGDATA to the postgres uid when it starts as root. If you
+      # pre-create this directory with restrictive permissions you get "initdb: could not change
+      # permissions of directory"; deleting it and letting compose recreate it is the fix (that also
+      # destroys the database, obviously).
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/pgdata:/var/lib/postgresql/data
+      # Optional: keep dumps on the same host (cron `pg_dump -Fc` into here). WAL archiving for
+      # point-in-time recovery needs archive_command + an archive target and is out of scope for this
+      # file — use a managed backup if you need PITR.
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/pgbackup:/pgbackup
+    ports:
+      # Loopback by default. Set POSTGRES_BIND_IP to this host's private address so the platform hosts
+      # can connect, and firewall 5432 to exactly those addresses: the image's generated pg_hba.conf
+      # accepts password auth from ANY source address (`host all all all scram-sha-256`), so the
+      # network layer is the only thing standing between the internet and a password guess.
+      - "${POSTGRES_BIND_IP:-127.0.0.1}:${POSTGRES_HOST_PORT:-5432}:5432"
+    networks: [data]
+    # Postgres uses /dev/shm for parallel-query dynamic shared memory and docker's default is 64MB,
+    # which surfaces as "could not resize shared memory segment" once parallel workers kick in.
+    shm_size: ${POSTGRES_SHM_SIZE:-256m}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nexbuild} -d ${POSTGRES_DB:-nexbuild}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    deploy:
+      resources:
+        limits:
+          cpus: ${POSTGRES_CPUS:-4}
+          memory: ${POSTGRES_MEMORY:-4g}
+    logging: *default-logging
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      # AOF is what makes a restart not lose queued work. everysec loses at most ~1s on power failure,
+      # and that is survivable here: BullMQ jobs are hints, the authoritative state is in Postgres
+      # (nb_deployments.desired_state / nb_turns / nb_conversations), and the deployer's 30s reconcile
+      # loop converges on the database even when a queued command vanished.
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - ${REDIS_APPENDFSYNC:-everysec}
+      # REQUIRED, not a preference: the platform shares this instance with BullMQ, and BullMQ's
+      # documented requirement is maxmemory-policy=noeviction. With an evicting policy Redis silently
+      # drops queue keys under memory pressure and jobs disappear mid-flight — the failure mode is
+      # "a generation just never finished", with nothing in the logs.
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-1gb}
+      - --maxmemory-policy
+      - noeviction
+      # Required as soon as this host is reachable from other machines. REDIS_URL must then carry it:
+      #   redis://:<password>@<data-host>:6379/0
+      # NOTE: the password is visible in `docker inspect` (both here and via the environment below).
+      # Mount a redis.conf instead if that is in your threat model.
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD must be set — this host is reachable from other machines}
+    environment:
+      # redis-server itself does not read this; it exists so the healthcheck can authenticate
+      # (an unauthenticated `redis-cli ping` answers NOAUTH and proves nothing).
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set — this host is reachable from other machines}
+    volumes:
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/redisdata:/data
+    ports:
+      # Same reasoning as Postgres: loopback by default, private address + firewall allowlist when the
+      # platform hosts need it. An open Redis with a weak password is an intrusion kit, not a cache.
+      - "${REDIS_BIND_IP:-127.0.0.1}:${REDIS_HOST_PORT:-6379}:6379"
+    networks: [data]
+    healthcheck:
+      # $$ so compose passes a literal $ to the container shell instead of interpolating it away.
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    deploy:
+      resources:
+        limits:
+          cpus: ${REDIS_CPUS:-2}
+          # Redis is single-threaded for command execution; the limit is about protecting the host from
+          # a runaway key space, and maxmemory above is the real bound.
+          memory: ${REDIS_MEMORY:-2g}
+    logging: *default-logging
+    restart: unless-stopped

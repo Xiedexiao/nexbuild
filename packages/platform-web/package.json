@@ -1,0 +1,36 @@
+{
+	"name": "@nexbuild/platform-web",
+	"version": "0.0.1",
+	"private": true,
+	"description": "NexBuild platform web: user workbench (create/generate/preview/publish) and admin console",
+	"type": "module",
+	"scripts": {
+		"clean": "rm -rf dist",
+		"dev": "vite",
+		"build": "vite build",
+		"preview": "vite preview",
+		"typecheck": "tsc --noEmit -p tsconfig.json"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"dependencies": {
+		"@ant-design/icons": "6.3.4",
+		"@nexbuild/platform-shared": "0.0.1",
+		"antd": "6.6.4",
+		"highlight.js": "10.7.3",
+		"material-icon-theme": "5.40.0",
+		"motion": "12.43.0",
+		"ogl": "1.0.11",
+		"react": "19.3.0",
+		"react-dom": "19.3.0",
+		"react-router-dom": "7.18.3"
+	},
+	"devDependencies": {
+		"@types/react": "19.3.0",
+		"@types/react-dom": "19.3.0",
+		"@vitejs/plugin-react": "6.1.1",
+		"typescript": "5.9.3",
+		"vite": "8.3.0"
+	}
+}

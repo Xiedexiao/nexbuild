@@ -1,0 +1,42 @@
+{
+	"name": "@nexbuild/platform-shared",
+	"version": "0.0.1",
+	"private": true,
+	"description": "NexBuild platform contracts: API DTOs, event types, zod schemas shared by server, worker and web",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		},
+		"./schema": {
+			"types": "./dist/schema.d.ts",
+			"import": "./dist/schema.js"
+		},
+		"./crypto": {
+			"types": "./dist/crypto.d.ts",
+			"import": "./dist/crypto.js"
+		},
+		"./storage": {
+			"types": "./dist/storage/index.d.ts",
+			"import": "./dist/storage/index.js"
+		}
+	},
+	"scripts": {
+		"clean": "rm -rf dist",
+		"dev": "tsgo -p tsconfig.build.json --watch --preserveWatchOutput",
+		"build": "tsgo -p tsconfig.build.json",
+		"typecheck": "tsgo --noEmit -p tsconfig.build.json",
+		"test": "vitest --run"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"dependencies": {
+		"@aws-sdk/client-s3": "3.1127.0",
+		"drizzle-orm": "0.45.2",
+		"zod": "3.25.76"
+	}
+}

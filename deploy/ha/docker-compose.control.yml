@@ -1,0 +1,240 @@
+name: nexbuild-ha-control
+
+# NexBuild control-plane stack for the multi-host ("enterprise HA") topology.
+# See deploy/ha/README.md for the full picture; deploy/docker-compose.yml stays untouched and is the
+# single-host delivery stack (do NOT run both on the same machine — the pinned network names
+# nexbuild_internal/nexbuild_runtime and the host data dirs would collide).
+#
+#   browser -> lb (nginx, host :80/:443)
+#                /            SPA static (platform-web dist, baked into the image)
+#                /api/*       -> upstream nb_api (N api replicas, round robin, no sticky sessions)
+#                /preview/*   -> nb_api -> {nb_previews.worker_host}:{web_port} on a worker node
+#                /apps/*      -> nb_api -> app container (see README §"尚未做到 HA 的部分")
+#                /metrics     -> 404 on the public vhost; loopback-only vhost on :9090 for scraping
+#             api x N (platform-server, stateless)
+#
+# What is deliberately NOT in this file:
+#   - Postgres / Redis. A control-plane replica set is only worth anything if the state survives any
+#     one host, so both are EXTERNAL shared services reached over DATABASE_URL / REDIS_URL. Run them
+#     from deploy/ha/docker-compose.data.yml on a dedicated host, or (recommended for production)
+#     point the two URLs at a managed RDS/ElastiCache-class service with its own HA.
+#   - worker / deployer / app-runtime. Those live on the worker nodes (docker-compose.node.yml):
+#     a worker owns local disk (workspaces), a per-host preview port range and a Docker daemon, so it
+#     cannot be scaled by adding replicas next to the api.
+#   - The nexbuild_runtime network. api replicas do NOT join it: published app containers are
+#     attached to the runtime network of the node that runs them, and a bridge network never spans
+#     hosts. Cross-node app/preview routing goes through the node's own HTTP endpoints registered in
+#     nb_deploy_nodes (api_url / deployer_url), i.e. a second hop over routable HTTP — not L2.
+#
+# Why the control network is NOT `internal: true` (the single-host stack pins nexbuild_internal that
+# way): every container here needs outbound reachability that is not in this compose project —
+# external Postgres, external Redis, the object store, the LLM providers behind
+# /admin/providers/:id/test, and the worker nodes' api_url/deployer_url. An internal network has no
+# default route, so all of that would fail. The compensating controls are the ones that actually
+# matter here: no api port is published on the host (only lb :80/:443 and the loopback :9090 metrics
+# vhost), and nginx refuses /metrics on the public vhost.
+
+# json-file log rotation for every service (20 MB x 3 files), identical to the single-host stack.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+networks:
+  control:
+    name: nexbuild_ha_control
+    driver: bridge
+    ipam:
+      config:
+        # Pinned (not the dynamic default bridge) so the subnet never moves between restarts and can
+        # be allowlisted in the worker nodes' firewalls. 172.31.243.0/24 is the first /24 the
+        # single-host stack does not use (240 internal / 241 runtime / 242 egress), so a host that
+        # runs both stacks still does not overlap. Override on collision — docker's own default pool
+        # covers 172.17.0.0/16..172.31.255.0/24.
+        - subnet: ${NB_CONTROL_SUBNET:-172.31.243.0/24}
+
+services:
+  # Edge load balancer. Built from the SAME Dockerfile.web as the single-host `web` service (one npm
+  # ci + vite build, shared BuildKit cache when both stacks are built on one machine); the baked-in
+  # deploy/nginx/web.conf is replaced at runtime by this project's lb.conf, because web.conf hardcodes
+  # `proxy_pass http://api:8080` (a single upstream) and knows nothing about replica sets, XFF hop
+  # counting or the /metrics denial. No second Dockerfile is needed for that: a bind mount over
+  # /etc/nginx/conf.d/default.conf wins over the image content, and `nginx -t` still runs at start.
+  lb:
+    image: ${LB_IMAGE:-nexbuild-ha-lb:1}
+    build:
+      # repo root, exactly like deploy/docker-compose.yml (`context: ..` there, `../..` from here)
+      context: ../..
+      dockerfile: deploy/Dockerfile.web
+    volumes:
+      - ./nginx/lb.conf:/etc/nginx/conf.d/default.conf:ro
+      # TLS is opt-in: uncomment together with the 443 server block in nginx/lb.conf and the 443
+      # port mapping below. nginx refuses to START when ssl_certificate points at a missing file, so
+      # an always-on 443 listener would break the default boot for everyone.
+      # - ${LB_TLS_DIR:-./tls}:/etc/nginx/tls:ro
+    ports:
+      # The only non-loopback ports this stack publishes.
+      - "${LB_HTTP_PORT:-80}:80"
+      # - "${LB_HTTPS_PORT:-443}:443"
+      # Loopback-only Prometheus endpoint (lb.conf's :9090 vhost -> one api replica's /metrics).
+      # Never bind this to a routable address: /metrics is unauthenticated by design.
+      - "127.0.0.1:${LB_METRICS_PORT:-9090}:9090"
+    networks: [control]
+    # service_started, NOT service_healthy, on purpose. nginx resolves the `api` upstream once at
+    # config load, so at least one api container must exist (otherwise: "host not found in upstream
+    # api" and the whole edge stays down — the same trap documented in deploy/README.md §9). Waiting
+    # for health instead would let ONE sick replica block the load balancer that is supposed to route
+    # around it; max_fails/fail_timeout in lb.conf is what pulls a failing backend out of rotation.
+    depends_on:
+      api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 512m
+    logging: *default-logging
+    restart: unless-stopped
+
+  # platform-server, N stateless replicas.
+  #
+  # Stateless is a code property, not a hope: JWT (no server sessions), rate-limit counters and
+  # idempotency records in Redis, cancel flags in Redis, and SSE replay sourced from nb_events with
+  # new-event notifications over Redis pub/sub. So a browser can be routed to a different replica on
+  # every request — including mid-SSE-reconnect — and no sticky session / session-affinity cookie is
+  # required. That is what makes `deploy.replicas` (or `up --scale api=N`) a legitimate scale knob.
+  #
+  # Scaling: edit API_REPLICAS and `up -d`, or `docker compose ... up -d --scale api=N`, then
+  # `docker compose ... restart lb` so nginx re-resolves the upstream (see lb.conf).
+  # Before raising the replica count, do the Postgres connection arithmetic in README §5-2:
+  #   api_replicas x DATABASE_POOL_MAX + nodes x (worker pool + deployer pool) < max_connections.
+  api:
+    image: ${API_IMAGE:-nexbuild-ha-api:1}
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.api
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      # --- external shared state (identical on EVERY host of the cluster) ---
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must point at the shared Postgres (e.g. postgres://nexbuild:SECRET@10.0.0.5:5432/nexbuild)}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL must point at the shared Redis (e.g. redis://:SECRET@10.0.0.5:6379)}
+      # Signs JWTs. Must be byte-identical cluster-wide or a token minted by one replica is rejected
+      # by the next one the LB picks.
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in deploy/ha/.env (openssl rand -hex 32)}
+      # Provider api-key cipher key (AES-256-GCM via HKDF). Empty = fall back to JWT_SECRET, which is
+      # the single-host behaviour. Set it (same value on api AND worker) to make rotating JWT_SECRET
+      # non-destructive for the api keys already stored in nb_providers.
+      NB_ENCRYPTION_SECRET: ${NB_ENCRYPTION_SECRET:-}
+
+      # --- Postgres pool + timeouts (per replica; multiply by API_REPLICAS) ---
+      # Server-side connections consumed by THIS replica. 10 x 2 replicas = 20 of max_connections.
+      DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-10}
+      # Kill a runaway query instead of letting it pin a pool slot forever; the api budget is tighter
+      # than the worker/deployer one (60000) because these are request-path queries.
+      DATABASE_STATEMENT_TIMEOUT_MS: ${DATABASE_STATEMENT_TIMEOUT_MS:-30000}
+      # Fail the request after this long waiting for a free connection rather than queueing behind a
+      # saturated pool (a queue here shows up to users as a hung page).
+      DATABASE_CONNECTION_TIMEOUT_MS: ${DATABASE_CONNECTION_TIMEOUT_MS:-10000}
+      DATABASE_IDLE_TIMEOUT_MS: ${DATABASE_IDLE_TIMEOUT_MS:-30000}
+
+      # --- edge behaviour ---
+      # Concurrent SSE streams per replica; 0 removes the cap. Exceeding it answers 503, so it must
+      # stay above the expected browser count divided by API_REPLICAS.
+      MAX_SSE_CONNECTIONS: ${MAX_SSE_CONNECTIONS:-5000}
+      # How many proxies in front of this process may set X-Forwarded-For. The nginx in THIS stack is
+      # one hop, so 1: request.ip becomes the address nginx appended, and a client-supplied XFF prefix
+      # cannot move it (rate limits are bucketed per IP — a forgeable header means unlimited budget).
+      # Put a cloud LB/CDN in front of nginx and this must become 2. 0 = ignore XFF entirely.
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
+      # Comma-separated allowlist. EMPTY MEANS "REFLECT ANY ORIGIN WITH CREDENTIALS", which is fine on
+      # a single host and not fine in production: set it to the public origin(s) of the LB.
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      # Per-IP budgets, counted in Redis so all replicas share them. 0 disables the general budget.
+      RATE_LIMIT_API_PER_MINUTE: ${RATE_LIMIT_API_PER_MINUTE:-900}
+      RATE_LIMIT_LOGIN_PER_MINUTE: ${RATE_LIMIT_LOGIN_PER_MINUTE:-5}
+
+      # --- paths ---
+      WORKSPACES_DIR: /data/workspaces
+      RELEASES_DIR: /data/releases
+      # pi RPC CLI bundle baked into the image (kept in sync with the worker's value).
+      PI_CLI_PATH: ${PI_CLI_PATH:-/app/packages/coding-agent/dist/bundle/cli.js}
+      # docker = published apps are deployer-managed containers (the only mode that works across
+      # hosts). process = v1 fallback that runs the artifact inside a worker and needs the api to
+      # reach that worker directly; do not use it in this topology.
+      RUNTIME_MODE: ${RUNTIME_MODE:-docker}
+      # Absolute URL of the LB (https://build.example.com). Cluster-wide identical: it is embedded in
+      # preview/publish links and event payloads. Never a per-node address.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?PUBLIC_BASE_URL must be the load balancer's public URL}
+      # Fallback only: the /preview proxy targets nb_previews.worker_host, which every node's worker
+      # writes as its own advertised address. The single-host default "worker" resolves to nothing
+      # here, so a preview row with an empty worker_host fails loudly instead of silently.
+      WORKER_HOST: ${WORKER_HOST:-worker}
+      # Admin read-through to a deployer's /internal/* (resources / logs / app-data tabs). This is
+      # only the DEFAULT/local target: platform-server now resolves nb_deployments.node_id ->
+      # nb_deploy_nodes.deployer_url and re-targets the client per deployment, so a control-plane
+      # replica reads live state from whichever node owns the container. Point this at any one node's
+      # published deployer port as the fallback for rows with node_id NULL (pre-clustering rows).
+      # That node needs NB_DEPLOYER_BIND_IP on its private IP plus a firewall allowlist.
+      DEPLOYER_INTERNAL_URL: ${DEPLOYER_INTERNAL_URL:-http://deployer:8090}
+      DEPLOYER_TIMEOUT_MS: ${DEPLOYER_TIMEOUT_MS:-8000}
+      # Shared token for the deployer's /internal/*. The api client sends x-nb-internal-token when
+      # this is non-empty, so it MUST equal NB_INTERNAL_TOKEN on every node's deployer. Empty on both
+      # sides = network isolation only.
+      NB_INTERNAL_TOKEN: ${NB_INTERNAL_TOKEN:-}
+      # This replica's own node id. /apps/{slug} is served locally (dialing the container name on the
+      # runtime network) only when it equals nb_deployments.node_id; otherwise the request is
+      # forwarded to that node's api_url. On a control-plane host that runs no containers this must
+      # NOT match any worker node's id, or it would try to dial container names it cannot resolve.
+      NB_NODE_ID: ${CONTROL_NODE_ID:-control}
+      # First boot only, when nb_users is empty. Safe with N replicas: the seed uses
+      # onConflictDoNothing, so the loser of the race logs and continues instead of crash-looping.
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      # Required in production: with NODE_ENV=production and an empty users table the api exits 1.
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # No NB_OBJECT_STORE_* here on purpose: platform-server never reads them (only the worker's
+      # publish pipeline and the deployer's artifact fetch do), so the credentials stay off the
+      # replicas that face the internet. Same reasoning for the Docker socket, which no api has.
+    volumes:
+      # Read-only. The api reads the workspace tree (GET /projects/:id/files, export, data tabs) and
+      # release artifacts (RUNTIME_MODE=process only) straight from disk. These mounts cover the
+      # CONTROL host's own directories only (projects whose nb_projects.node_id is NULL or equals
+      # this replica's NB_NODE_ID). Projects generated on a worker node are NOT served from here:
+      # the api forwards those reads to that node's api_url (lib/nodes.ts forwardWorkspaceRead), so
+      # shared storage (NFS/...) between the control host and the nodes is no longer required.
+      # NB_DATA_ROOT must stay OUTSIDE the repo: deploy/data is dockerignored and gitignored, while a
+      # new in-repo path would land in the build context (pgdata/app data are owned by container uids,
+      # which aborts image builds with "error from sender: permission denied").
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/workspaces:/data/workspaces:ro
+      - ${NB_DATA_ROOT:-/var/lib/nexbuild}/releases:/data/releases:ro
+    networks: [control]
+    healthcheck:
+      # Liveness, not readiness. /api/v1/health/ready also probes Postgres and Redis and answers 503
+      # while either is unreachable — using it here would make compose restart every replica during a
+      # database blip, turning a partial outage into a full one. Readiness belongs to the load
+      # balancer / orchestrator probe, liveness to the restart policy.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/v1/health/live').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    # The api's own SIGTERM handler gives SSE streams and in-flight requests 10s before forcing an
+    # exit (SHUTDOWN_GRACE_MS). Docker's default 10s would SIGKILL at the same instant, so the
+    # graceful path could never report its own outcome (exit 137 instead of 0/1).
+    stop_grace_period: 15s
+    deploy:
+      replicas: ${API_REPLICAS:-2}
+      resources:
+        limits:
+          cpus: ${API_CPUS:-1}
+          memory: ${API_MEMORY:-1g}
+    logging: *default-logging
+    restart: unless-stopped

@@ -1,0 +1,1 @@
+ALTER TABLE "nb_projects" ADD COLUMN "seed_snapshot_id" uuid;

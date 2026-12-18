@@ -1,0 +1,195 @@
+/* NexBuild shared design tokens. Light is the primary surface; dark keeps the same hierarchy. */
+
+:root {
+	color-scheme: light;
+	--nb-page-bg: #fafafa;
+	--nb-card-bg: #ffffff;
+	--nb-elevated-bg: #ffffff;
+	--nb-sunken-bg: #f5f5f5;
+	--nb-user-bubble: #f1f3f5;
+	--nb-border: rgba(0, 0, 0, 0.1);
+	--nb-border-strong: rgba(0, 0, 0, 0.16);
+	--nb-border-soft: rgba(0, 0, 0, 0.08);
+	--nb-text-1: #171717;
+	--nb-text-2: #4d4d4d;
+	--nb-text-3: #666666;
+	--nb-accent: #0070f3;
+	--nb-accent-soft: #0070f3;
+	--nb-accent-2: #0070f3;
+	--nb-accent-wash: rgba(0, 112, 243, 0.08);
+	--nb-cyan-wash: rgba(0, 112, 243, 0.06);
+	--nb-accent-border: rgba(0, 112, 243, 0.28);
+	--nb-accent-text: #0070f3;
+	--nb-success: #16794c;
+	--nb-success-text: #16794c;
+	--nb-warning: #a15c00;
+	--nb-danger: #d92d20;
+	--nb-success-wash: rgba(22, 121, 76, 0.08);
+	--nb-success-border: rgba(22, 121, 76, 0.26);
+	--nb-danger-wash: rgba(217, 45, 32, 0.07);
+	--nb-danger-border: rgba(217, 45, 32, 0.25);
+	--nb-hover-overlay: rgba(0, 0, 0, 0.045);
+	--nb-soft-overlay: rgba(0, 0, 0, 0.03);
+	--nb-grid-line: transparent;
+	--nb-glass-bg: #ffffff;
+	--nb-glass-border: rgba(0, 0, 0, 0.1);
+	--nb-header-bg: rgba(255, 255, 255, 0.96);
+	--nb-panel-gradient: #ffffff;
+	--nb-title-gradient: #171717;
+	--nb-stage-bg: #f5f5f5;
+	--nb-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
+	--nb-shadow-glow: 0 4px 14px rgba(0, 0, 0, 0.07);
+	--nb-shadow-float: 0 12px 32px rgba(0, 0, 0, 0.12);
+	--nb-radius: 12px;
+	--nb-header-h: 60px;
+	--nb-font-sans: "Geist", "Geist Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+	--nb-mono: "Geist Mono", "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+	--nb-gradient: #0070f3;
+	--nb-gradient-soft: rgba(0, 112, 243, 0.08);
+	--nb-ambience-1: transparent;
+	--nb-ambience-2: transparent;
+	--nb-blob-1: transparent;
+	--nb-blob-2: transparent;
+	--nb-scrollbar: #c7c7c7;
+	--nb-scrollbar-hover: #a3a3a3;
+	--nb-code-bg: #1e1e1e;
+	--nb-code-gutter: #1e1e1e;
+	--nb-code-text: #d4d4d4;
+}
+
+:root[data-theme="dark"] {
+	color-scheme: dark;
+	--nb-page-bg: #0a0a0a;
+	--nb-card-bg: #111111;
+	--nb-elevated-bg: #171717;
+	--nb-sunken-bg: #0f0f0f;
+	--nb-user-bubble: #1b1b1e;
+	--nb-border: rgba(255, 255, 255, 0.12);
+	--nb-border-strong: rgba(255, 255, 255, 0.2);
+	--nb-border-soft: rgba(255, 255, 255, 0.09);
+	--nb-text-1: #ededed;
+	--nb-text-2: #b3b3b3;
+	--nb-text-3: #8f8f8f;
+	--nb-accent: #3291ff;
+	--nb-accent-soft: #69aaff;
+	--nb-accent-2: #3291ff;
+	--nb-accent-wash: rgba(50, 145, 255, 0.13);
+	--nb-cyan-wash: rgba(50, 145, 255, 0.1);
+	--nb-accent-border: rgba(50, 145, 255, 0.36);
+	--nb-accent-text: #69aaff;
+	--nb-success: #4cca8a;
+	--nb-success-text: #4cca8a;
+	--nb-warning: #f2b84b;
+	--nb-danger: #ff6b61;
+	--nb-success-wash: rgba(76, 202, 138, 0.1);
+	--nb-success-border: rgba(76, 202, 138, 0.3);
+	--nb-danger-wash: rgba(255, 107, 97, 0.1);
+	--nb-danger-border: rgba(255, 107, 97, 0.3);
+	--nb-hover-overlay: rgba(255, 255, 255, 0.06);
+	--nb-soft-overlay: rgba(255, 255, 255, 0.035);
+	--nb-glass-bg: #111111;
+	--nb-glass-border: rgba(255, 255, 255, 0.12);
+	--nb-header-bg: rgba(10, 10, 10, 0.96);
+	--nb-panel-gradient: #111111;
+	--nb-title-gradient: #ededed;
+	--nb-stage-bg: #080808;
+	--nb-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3);
+	--nb-shadow-glow: 0 4px 16px rgba(0, 0, 0, 0.34);
+	--nb-shadow-float: 0 12px 32px rgba(0, 0, 0, 0.45);
+	--nb-gradient: #3291ff;
+	--nb-gradient-soft: rgba(50, 145, 255, 0.13);
+	--nb-scrollbar: #3d3d3d;
+	--nb-scrollbar-hover: #5c5c5c;
+}
+
+* {
+	box-sizing: border-box;
+	scrollbar-width: thin;
+	scrollbar-color: var(--nb-scrollbar) transparent;
+}
+
+html,
+body,
+#root {
+	height: 100%;
+	margin: 0;
+}
+
+body {
+	background: var(--nb-page-bg);
+	color: var(--nb-text-1);
+	font-family: var(--nb-font-sans);
+	font-size: 14px;
+	line-height: 1.5;
+	-webkit-font-smoothing: antialiased;
+	text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+textarea,
+select {
+	font: inherit;
+}
+
+button,
+a {
+	-webkit-tap-highlight-color: transparent;
+}
+
+::selection {
+	background: var(--nb-accent-wash);
+	color: var(--nb-text-1);
+}
+
+*::-webkit-scrollbar {
+	width: 9px;
+	height: 9px;
+}
+
+*::-webkit-scrollbar-thumb {
+	background: var(--nb-scrollbar);
+	border: 2px solid transparent;
+	border-radius: 8px;
+	background-clip: content-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+	background: var(--nb-scrollbar-hover);
+	border: 2px solid transparent;
+	background-clip: content-box;
+}
+
+*::-webkit-scrollbar-track {
+	background: transparent;
+}
+
+:focus-visible {
+	outline: 2px solid var(--nb-accent);
+	outline-offset: 2px;
+}
+
+.nb-gradient-text {
+	color: var(--nb-accent);
+}
+
+.nb-logo-dot {
+	width: 16px;
+	height: 16px;
+	flex: 0 0 auto;
+	display: inline-block;
+	border-radius: 4px;
+	background: var(--nb-accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+}
