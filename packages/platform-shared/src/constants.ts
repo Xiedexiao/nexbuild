@@ -186,6 +186,7 @@ export const RELEASE_PORT_MAX = 4399;
 export const SETTINGS_KEYS = [
 	"registration_enabled",
 	"user_model_selection_enabled",
+	"generation_model_source",
 	"generation_concurrency",
 	"max_active_turns_per_user",
 	"max_active_previews_per_user",
@@ -212,9 +213,47 @@ export const SETTINGS_KEYS = [
 ] as const;
 export type SettingsKey = (typeof SETTINGS_KEYS)[number];
 
+/**
+ * Which models the generation pipeline may use (admin console setting generation_model_source).
+ *   "current" 当前模式：per-user desktop catalogs (desktop:<username>) participate; their priority
+ *             relative to shared/manual providers follows the environment NB_MODEL_PRIORITY
+ *             ("user" = desktop first, "gateway" = shared providers first).
+ *   "admin"   管理台配置的模型：ONLY shared/manual providers; desktop:* catalogs never participate
+ *             (no selection, no fallback, not materialized, hidden from GET /models and select-model).
+ * Only the literal "admin" selects the admin-only mode; anything else means "current".
+ */
+export const GENERATION_MODEL_SOURCES = ["current", "admin"] as const;
+export type GenerationModelSource = (typeof GENERATION_MODEL_SOURCES)[number];
+export const DEFAULT_GENERATION_MODEL_SOURCE: GenerationModelSource = "current";
+
+/** Coerce an unknown/legacy stored value onto the frozen union (default: current). */
+export function asGenerationModelSource(value: unknown): GenerationModelSource {
+	return value === "admin" ? "admin" : DEFAULT_GENERATION_MODEL_SOURCE;
+}
+
+/** Per-user desktop catalogs are stored as providers named desktop:<username> (credential scope). */
+export const DESKTOP_PROVIDER_PREFIX = "desktop:";
+
+export function isDesktopProviderName(name: string): boolean {
+	return name.startsWith(DESKTOP_PROVIDER_PREFIX);
+}
+
+/**
+ * Whether a provider may serve generation under the given model source. Pure predicate shared by
+ * server (selector/DTO/selection guards) and worker (model resolution/materialization).
+ */
+export function modelSourceAllowsProvider(source: GenerationModelSource, providerName: string): boolean {
+	return source === "admin" ? !isDesktopProviderName(providerName) : true;
+}
+
 export interface PlatformSettings {
 	registration_enabled: boolean;
 	user_model_selection_enabled: boolean;
+	/**
+	 * 生成模型来源（管理台开关）：current=当前模式（桌面按人目录参与，顺序由 NB_MODEL_PRIORITY 决定）；
+	 * admin=只用管理台配置的（共享/手动）模型，桌面按人目录完全不参与。
+	 */
+	generation_model_source: GenerationModelSource;
 	generation_concurrency: number;
 	max_active_turns_per_user: number;
 	max_active_previews_per_user: number;
@@ -260,6 +299,9 @@ export const DEFAULT_SETTINGS: PlatformSettings = {
 	// 一次性收敛未被管理台显式开启过的种子默认值。管理台“开放注册”可随时重新开启。
 	registration_enabled: false,
 	user_model_selection_enabled: true,
+	// 默认保持既有行为（当前模式）。首次启动时 seedSettings 会用环境变量 NB_MODEL_PRIORITY 覆盖
+	// 这个初始值（gateway → admin），之后以管理台开关为准（环境变量只决定首装默认值）。
+	generation_model_source: DEFAULT_GENERATION_MODEL_SOURCE,
 	generation_concurrency: 2,
 	// New-install default only: seedSettings is onConflictDoNothing, so existing installs keep their
 	// stored nb_settings value and change it via PUT /admin/settings. Admin-configurable (1-32,

@@ -5,6 +5,7 @@
 import {
 	conversationChannel,
 	copyConversationRequest,
+	DESKTOP_PROVIDER_PREFIX,
 	type EventNotification,
 	type PlatformEvent,
 	type SendMessageResponseDto,
@@ -28,6 +29,7 @@ import {
 import { ApiError } from "../lib/errors.ts";
 import { appendEvents, publishEventNotifications } from "../lib/events.ts";
 import { idempotencyPreHandler } from "../lib/idempotency.ts";
+import { effectiveModelOption, isModelRowAllowed, modelPriorityFromEnv } from "../lib/model-source.ts";
 import { parseUuidParam, queryString } from "../lib/query.ts";
 import type { RedisSubscriberHandle } from "../lib/redis.ts";
 import { formatSseFrame, formatStreamErrorFrame, SSE_HEARTBEAT_FRAME } from "../lib/sse.ts";
@@ -61,6 +63,7 @@ async function loadAccessibleConversation(deps: AppDeps, request: FastifyRequest
 async function conversationDtoFor(deps: AppDeps, conversationId: string) {
 	const found = await deps.repos.conversations.findWithProject(conversationId);
 	if (found === undefined) throw ApiError.internal("conversation vanished");
+	const settings = await deps.settingsStore.get();
 	const [active, pending] = await Promise.all([
 		found.conversation.activeModelId !== null
 			? deps.repos.models.findWithProvider(found.conversation.activeModelId)
@@ -69,26 +72,24 @@ async function conversationDtoFor(deps: AppDeps, conversationId: string) {
 			? deps.repos.models.findWithProvider(found.conversation.pendingModelId)
 			: Promise.resolve(undefined),
 	]);
-	// 显示口径与 worker resolveModel 对齐：显式选择优先；其余按 NB_MODEL_PRIORITY（默认 user）：
-	// user=按人可用目录优先、网关兜底；gateway=网关优先、按人目录兜底；再回退全局默认/任意启用。
-	const priority = process.env.NB_MODEL_PRIORITY?.trim() === "gateway" ? "gateway" : "user";
+	// 显示口径与 worker resolveModel 对齐：显式选择优先（但必须落在 generation_model_source 允许的
+	// 供应商上，否则按未选择处理）；其余按来源+NB_MODEL_PRIORITY（默认 user）选：
+	// current=桌面按人目录/网关按优先级参与；admin=只用管理台配置的模型。再回退全局默认。
+	const priority = modelPriorityFromEnv();
 	const owner = await deps.repos.users.findById(found.project.ownerId);
-	const desktopName = owner !== undefined ? `desktop:${owner.username}` : null;
-	let effective = active;
-	if (effective === undefined) {
+	const desktopName = owner !== undefined ? `${DESKTOP_PROVIDER_PREFIX}${owner.username}` : null;
+	const allowedActive = active !== undefined && isModelRowAllowed(settings, active.providerName) ? active : undefined;
+	const allowedPending =
+		pending !== undefined && isModelRowAllowed(settings, pending.providerName) ? pending : undefined;
+	let effective = allowedActive !== undefined ? modelOptionDto(allowedActive.model, allowedActive.providerName) : null;
+	if (effective === null) {
 		const enabled = await deps.repos.models.listEnabledWithProvider();
-		const isGateway = (row: { providerName: string }): boolean => !row.providerName.startsWith("desktop:");
-		const gateway = enabled.find((row) => isGateway(row) && row.model.isDefault) ?? enabled.find(isGateway);
-		const desktop = desktopName !== null ? enabled.find((row) => row.providerName === desktopName) : undefined;
-		effective = priority === "user" ? (desktop ?? gateway) : (gateway ?? desktop);
-		if (effective === undefined) {
-			effective = enabled.find((row) => row.model.isDefault) ?? enabled[0];
-		}
+		effective = effectiveModelOption(enabled, settings.generation_model_source, priority, desktopName);
 	}
 	return conversationDto(
 		found.conversation,
-		effective !== undefined ? modelOptionDto(effective.model, effective.providerName) : null,
-		pending !== undefined ? modelOptionDto(pending.model, pending.providerName) : null,
+		effective,
+		allowedPending !== undefined ? modelOptionDto(allowedPending.model, allowedPending.providerName) : null,
 	);
 }
 
@@ -216,7 +217,8 @@ export function conversationRoutes(deps: AppDeps): FastifyPluginAsync {
 				}
 				const body = parseWith(selectModelRequest, request.body);
 				const found = await deps.repos.models.findWithProvider(parseUuidParam(body.modelId, "model id"));
-				if (found === undefined || !found.model.enabled) {
+				// 管理台来源模式下，桌面按人目录里的模型不属于可选项（GET /models 也不返回它们）。
+				if (found === undefined || !found.model.enabled || !isModelRowAllowed(settings, found.providerName)) {
 					throw ApiError.notFound("model not found or not enabled");
 				}
 				const modelRef = {

@@ -8,11 +8,13 @@ import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
 	cancelKey,
+	DESKTOP_PROVIDER_PREFIX,
 	type EventPayloadMap,
 	type GenerationJob,
 	guidancePendingKey,
 	type InteractionPrompt,
 	type ModelRefSnapshot,
+	modelSourceAllowsProvider,
 	type PlatformEventType,
 	type PlatformSettings,
 	type ProviderApi,
@@ -119,6 +121,7 @@ import {
 	parseModelPolicy,
 	selectParamRule,
 } from "./model-policy.ts";
+import { selectModelCandidate } from "./model-selection.ts";
 import {
 	costMicros,
 	DeltaAggregator,
@@ -267,39 +270,16 @@ function isAffirmative(answer: unknown): boolean {
 async function resolveModel(
 	db: Db,
 	conversation: ConversationRow,
+	settings: Pick<PlatformSettings, "generation_model_source">,
 	priority: "user" | "gateway" = "user",
 	routing?: { policy: ModelPolicy; stats: ReadonlyMap<string, ModelOutcomeStat> },
 ): Promise<ModelSelection | undefined> {
-	// drizzle select builders are single-use; build a fresh joined query per lookup.
-	const joinQuery = () =>
-		db
-			.select({ model: models, provider: providers })
-			.from(models)
-			.innerJoin(providers, eq(models.providerId, providers.id));
-	const loadById = async (modelId: string | null): Promise<ModelSelection | undefined> => {
-		if (modelId === null) return undefined;
-		const rows = await joinQuery()
-			.where(and(eq(models.id, modelId), eq(models.enabled, true), eq(providers.enabled, true)))
-			.limit(1);
-		const row = rows[0];
-		return row === undefined ? undefined : { model: row.model, provider: row.provider, promoted: false };
-	};
-	// 显式选择（pending/active）优先，尊重用户/平台意图。
-	if (conversation.pendingModelId !== null) {
-		const pending = await loadById(conversation.pendingModelId);
-		if (pending !== undefined) return { ...pending, promoted: true };
-	}
-	if (conversation.activeModelId !== null) {
-		const active = await loadById(conversation.activeModelId);
-		if (active !== undefined) return active;
-	}
-	const enabled = await joinQuery()
+	const rows = await db
+		.select({ model: models, provider: providers })
+		.from(models)
+		.innerJoin(providers, eq(models.providerId, providers.id))
 		.where(and(eq(models.enabled, true), eq(providers.enabled, true)))
 		.orderBy(asc(models.createdAt));
-	// 候选优先级由 NB_MODEL_PRIORITY 控制："user"=按人可用目录（desktop:<工号>）优先、网关兜底；
-	// "gateway"=共享网关优先、按人目录兜底。保证选中的模型落在该用户实际可用的凭证/目录上。
-	const isGateway = (row: { provider: { name: string } }): boolean => !row.provider.name.startsWith("desktop:");
-	const gateway = enabled.find((row) => isGateway(row) && row.model.isDefault) ?? enabled.find(isGateway);
 	const ownerRows = await db
 		.select({ username: users.username })
 		.from(conversations)
@@ -307,26 +287,23 @@ async function resolveModel(
 		.innerJoin(users, eq(users.id, projects.ownerId))
 		.where(eq(conversations.id, conversation.id))
 		.limit(1);
-	const ownerName = ownerRows[0]?.username ?? "";
-	const desktopRow =
-		ownerName !== "" ? enabled.find((row) => row.provider.name === `desktop:${ownerName}`) : undefined;
-	// RSI model_params_policy.routing: when enabled, pick among this user's usable models
-	// (shared gateway + the owner's own desktop catalog) by UCB score over recent outcomes.
-	if (routing?.policy.routing.enabled === true) {
-		const usable = enabled
-			.filter((row) => isGateway(row) || (ownerName !== "" && row.provider.name === `desktop:${ownerName}`))
-			.map((row) => ({ ...row, key: `${row.provider.name}/${row.model.modelId}` }));
-		if (usable.length > 0) {
-			const picked = orderCandidatesByPolicy(usable, routing.stats, routing.policy.routing)[0];
-			if (picked !== undefined) return { model: picked.model, provider: picked.provider, promoted: false };
-		}
-	}
-	const preferred = priority === "user" ? (desktopRow ?? gateway) : (gateway ?? desktopRow);
-	if (preferred !== undefined) return { model: preferred.model, provider: preferred.provider, promoted: false };
-	const def = enabled.find((row) => row.model.isDefault);
-	if (def !== undefined) return { model: def.model, provider: def.provider, promoted: false };
-	const fallback = enabled[0];
-	return fallback === undefined ? undefined : { model: fallback.model, provider: fallback.provider, promoted: false };
+	// 选路规则（显式选择 → RSI 路由 → 按 NB_MODEL_PRIORITY 的桌面/共享优先链 → 默认/第一个启用）
+	// 全在纯函数里；generation_model_source=admin 时它会先剔除全部 desktop:* 行，显式选择的桌面
+	// 模型同样被忽略并回落到管理台默认模型。
+	const picked = selectModelCandidate(rows, {
+		source: settings.generation_model_source,
+		priority,
+		ownerName: ownerRows[0]?.username ?? "",
+		activeModelRowId: conversation.activeModelId,
+		pendingModelRowId: conversation.pendingModelId,
+		...(routing !== undefined ? { routing: { policy: routing.policy.routing, stats: routing.stats } } : {}),
+	});
+	if (picked === undefined) return undefined;
+	return {
+		model: picked.candidate.model,
+		provider: picked.candidate.provider,
+		promoted: picked.promoted,
+	};
 }
 
 async function loadModelOutcomeStats(db: Db): Promise<Map<string, ModelOutcomeStat>> {
@@ -359,6 +336,7 @@ async function resolveFallbackModel(
 	deps: TurnRunDeps,
 	conversation: ConversationRow,
 	excludeModelRowId: string,
+	source: PlatformSettings["generation_model_source"],
 	policy: ModelPolicy,
 	stats: ReadonlyMap<string, ModelOutcomeStat>,
 ): Promise<ModelSelection | undefined> {
@@ -379,7 +357,12 @@ async function resolveFallbackModel(
 		const ownerName = ownerRows[0]?.username ?? "";
 		const candidates = rows
 			.filter((row) => row.model.id !== excludeModelRowId)
-			.filter((row) => !row.provider.name.startsWith("desktop:") || row.provider.name === `desktop:${ownerName}`)
+			.filter((row) => modelSourceAllowsProvider(source, row.provider.name))
+			.filter(
+				(row) =>
+					!row.provider.name.startsWith(DESKTOP_PROVIDER_PREFIX) ||
+					row.provider.name === `${DESKTOP_PROVIDER_PREFIX}${ownerName}`,
+			)
 			.filter(
 				(row) =>
 					row.provider.apiKeyCipher === null ||
@@ -1585,12 +1568,16 @@ export async function runGenerationTurn(deps: TurnRunDeps, job: GenerationJob): 
 		const preloadedArtifacts = await loadEffectiveArtifacts(deps.db, projectId);
 		activePolicy = parseModelPolicy(preloadedArtifacts.get(KIND_MODEL_PARAMS_POLICY)?.content);
 		const modelStats = await loadModelOutcomeStats(deps.db);
-		const initialSelection = await resolveModel(deps.db, conversation, deps.env.modelPriority, {
+		const initialSelection = await resolveModel(deps.db, conversation, settings, deps.env.modelPriority, {
 			policy: activePolicy,
 			stats: modelStats,
 		});
 		if (initialSelection === undefined) {
-			throw new TurnFailure("没有可用的模型：请先在管理台配置供应商与模型并启用");
+			throw new TurnFailure(
+				settings.generation_model_source === "admin"
+					? "没有可用的模型：平台当前只使用管理台配置的模型，请先配置并启用共享/手动供应商下的模型（桌面按人目录不参与）"
+					: "没有可用的模型：请先在管理台配置供应商与模型并启用",
+			);
 		}
 		selection = initialSelection;
 		modelRef = {
@@ -1636,6 +1623,8 @@ export async function runGenerationTurn(deps: TurnRunDeps, job: GenerationJob): 
 		const enabledModels = await deps.db.select().from(models).where(eq(models.enabled, true));
 		const materializeProviders: MaterializeProvider[] = [];
 		for (const provider of enabledProviders) {
+			// 管理台来源模式下桌面按人目录不进 models.json：引擎连切换都不可能切到它。
+			if (!modelSourceAllowsProvider(settings.generation_model_source, provider.name)) continue;
 			const providerModels = enabledModels.filter((model) => model.providerId === provider.id);
 			if (providerModels.length === 0) continue;
 			let apiKey: string | undefined;
@@ -2107,6 +2096,7 @@ ${fileRows.map((row) => `【附件文档：${row.fileName}】\n${row.textContent
 						deps,
 						conversation,
 						selection.model.id,
+						settings.generation_model_source,
 						activePolicy,
 						modelStats,
 					);

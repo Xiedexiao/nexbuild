@@ -1,7 +1,13 @@
 // Platform settings loaded from nb_settings, merged over the frozen defaults. The worker re-reads
 // settings at startup, on nb:settings notifications, and per preview-reaper tick so admin changes
 // take effect without a restart (architecture §9).
-import { DEFAULT_SETTINGS, type PlatformSettings, SETTINGS_KEYS, type SettingsKey } from "@nexbuild/platform-shared";
+import {
+	asGenerationModelSource,
+	DEFAULT_SETTINGS,
+	type PlatformSettings,
+	SETTINGS_KEYS,
+	type SettingsKey,
+} from "@nexbuild/platform-shared";
 import { settings } from "@nexbuild/platform-shared/schema";
 import type { Db } from "./db.ts";
 
@@ -60,5 +66,7 @@ export async function loadSettings(db: Db): Promise<PlatformSettings> {
 		(merged as unknown as Record<string, unknown>)[row.key] = value;
 	}
 	merged.generation_concurrency = Math.max(1, Math.min(32, Math.trunc(merged.generation_concurrency)));
+	// Unknown/legacy strings (corrupt row, future enum) fall back to the frozen default source.
+	merged.generation_model_source = asGenerationModelSource(merged.generation_model_source);
 	return merged;
 }

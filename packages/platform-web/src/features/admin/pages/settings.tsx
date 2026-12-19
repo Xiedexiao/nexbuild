@@ -16,6 +16,7 @@ import { useReportError } from "../shared";
 const RENDERED_SETTINGS_KEYS: Record<SettingsKey, true> = {
 	registration_enabled: true,
 	user_model_selection_enabled: true,
+	generation_model_source: true,
 	gallery_enabled: true,
 	platform_public_url: true,
 	generation_concurrency: true,
@@ -184,7 +185,7 @@ export default function SettingsPage() {
 				type="info"
 				showIcon
 				message="配置生效路径（架构 §9）"
-				description="开关/公共 URL：api 每请求读取（5s 缓存），约 5 秒生效；应用市场开关：/gallery 每次请求读取，即时生效；并发与配额：保存后广播 worker，即时生效；用户启停/角色：即时生效；预览空闲超时：worker 定时扫描，分钟级生效；预览总配额与端口段：保存后即时读取，端口改动只影响之后启动的预览；模型与模板内容：下一轮生成生效（见各自管理页）。"
+				description="开关/公共 URL：api 每请求读取（5s 缓存），约 5 秒生效；生成模型来源：api 即时生效、生成侧下一轮生效；应用市场开关：/gallery 每次请求读取，即时生效；并发与配额：保存后广播 worker，即时生效；用户启停/角色：即时生效；预览空闲超时：worker 定时扫描，分钟级生效；预览总配额与端口段：保存后即时读取，端口改动只影响之后启动的预览；模型与模板内容：下一轮生成生效（见各自管理页）。"
 			/>
 			{loadError != null && (
 				<Alert type="error" showIcon message="平台设置加载失败" description={loadError} closable />
@@ -210,9 +211,22 @@ export default function SettingsPage() {
 						name="user_model_selection_enabled"
 						label="允许用户选择模型"
 						valuePropName="checked"
-						extra="关闭后会话只能使用默认模型；约 5 秒生效"
+						extra="关闭后会话只能使用默认模型，模型选择器只显示默认模型且切换接口返回 403；约 5 秒生效"
 					>
 						<Switch checkedChildren="开" unCheckedChildren="关" />
+					</Form.Item>
+					<Form.Item
+						name="generation_model_source"
+						label="生成模型来源"
+						rules={[{ required: true, message: "请选择生成模型来源" }]}
+						extra="决定生成、模型选择器与新会话默认模型用哪套模型：当前模式=桌面端按工号同步的模型目录（desktop:*）参与，顺序按部署环境变量 NB_MODEL_PRIORITY（默认按人优先、网关兜底）；管理员配置的模型=只使用「供应商与模型」页里共享/手动供应商下的模型，桌面按人目录的模型完全不参与。下一轮生成生效；已显式选择桌面模型的会话会回到管理台默认模型。"
+					>
+						<Select
+							options={[
+								{ value: "current", label: "当前模式（桌面按人目录 + 管理台模型）" },
+								{ value: "admin", label: "管理员配置的模型（仅共享/手动供应商）" },
+							]}
+						/>
 					</Form.Item>
 					<Form.Item
 						name="gallery_enabled"

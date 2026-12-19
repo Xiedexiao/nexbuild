@@ -2,7 +2,7 @@
 // 写入 models.json（平台托管参数默认值），发送 prompt/修复提示并收集结果与 usage。
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ProviderApi } from "@nexbuild/platform-shared";
+import { modelSourceAllowsProvider, type PlatformSettings, type ProviderApi } from "@nexbuild/platform-shared";
 import { decryptApiKey } from "@nexbuild/platform-shared/crypto";
 import { type ModelRow, models, type ProviderRow, providers } from "@nexbuild/platform-shared/schema";
 import { and, asc, eq } from "drizzle-orm";
@@ -29,20 +29,31 @@ export interface RsiModelSelection {
 	apiKey: string | null;
 }
 
-/** Pick the RSI model: preferred nb_models.id -> isDefault -> first enabled (provider must be enabled). */
-export async function resolveRsiModel(env: WorkerEnv, db: Db, preferredModelId: string): Promise<RsiModelSelection> {
+/** Pick the RSI model: preferred nb_models.id -> isDefault -> first enabled (provider must be enabled).
+ *  generation_model_source=admin excludes desktop:* catalogs, matching the generation pipeline. */
+export async function resolveRsiModel(
+	env: WorkerEnv,
+	db: Db,
+	preferredModelId: string,
+	source: PlatformSettings["generation_model_source"] = "current",
+): Promise<RsiModelSelection> {
 	const rows = await db
 		.select({ model: models, provider: providers })
 		.from(models)
 		.innerJoin(providers, eq(models.providerId, providers.id))
 		.where(and(eq(models.enabled, true), eq(providers.enabled, true)))
 		.orderBy(asc(models.createdAt));
+	const allowed = rows.filter((row) => modelSourceAllowsProvider(source, row.provider.name));
 	const picked =
-		(preferredModelId !== "" ? rows.find((row) => row.model.id === preferredModelId) : undefined) ??
-		rows.find((row) => row.model.isDefault) ??
-		rows[0];
+		(preferredModelId !== "" ? allowed.find((row) => row.model.id === preferredModelId) : undefined) ??
+		allowed.find((row) => row.model.isDefault) ??
+		allowed[0];
 	if (picked === undefined) {
-		throw new Error("没有可用的模型：请先在管理台配置供应商与模型并启用");
+		throw new Error(
+			source === "admin"
+				? "没有可用的模型：平台当前只使用管理台配置的模型，请先配置并启用共享/手动供应商下的模型（桌面按人目录不参与）"
+				: "没有可用的模型：请先在管理台配置供应商与模型并启用",
+		);
 	}
 	let apiKey: string | null = null;
 	if (picked.provider.apiKeyCipher !== null) {

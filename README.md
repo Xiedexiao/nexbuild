@@ -39,6 +39,7 @@ browser ──> web (nginx, :3100)
 | --- | --- | --- |
 | 生成与时间线 | 自然语言建项目；SSE 实时时间线（消息增量/工具调用/文件变更/发布与运行时事件），`Last-Event-ID` 断线重放 | `POST /api/v1/projects`、`GET /api/v1/conversations/:id/events` |
 | 多轮与分支 | 会话续接、模型切换（下一轮生效）、会话列表/复制（按 sequence 分支，记录来源）/归档 | `GET /api/v1/projects/:id/conversations`、`POST /api/v1/conversations/:id/copy` |
+| 生成模型来源 | 管理台开关 `generation_model_source`：当前模式（桌面按工号目录参与，顺序由 `NB_MODEL_PRIORITY` 决定）或管理员配置的模型（只用共享/手动供应商，桌面目录完全不参与）；决定生成、模型选择器与新会话默认模型 | `PUT /api/v1/admin/settings`、`/admin/settings` 页面 |
 | 模板中心 | 模板=系统提示词+脚手架指令（管理台可改，下一轮生效）；用户侧可选模板建项目并在项目上回显 | `GET /api/v1/templates`、`/templates` 页面 |
 | 热预览 | 预览进程直出前端（静态/vite），`/preview/{id}/api/*` 反代后端端口 | `POST /api/v1/projects/:id/preview` |
 | 全栈框架应用（默认模板） | 确定性骨架 `react-fullstack`：前端 Vite+React 18+TS+**antd 5**+router+axios，后端 Express+**TypeScript**（预览 tsx / 发布 tsc→dist 纯 node）+ **SQLite**（node:sqlite，DATA_DIR 持久化，数据库页签可浏览）；创建项目时播种骨架，引擎在骨架上写业务 | [40-fullstack-template.md](specs/zhida/40-fullstack-template.md) |

@@ -553,16 +553,24 @@ export async function seedBootstrapAdmin(db: Db, config: ServerConfig, log: Seed
  * full-stack skeleton template instead. Only the seeded value is overridden here: seedSettings
  * inserts per key with onConflictDoNothing, so EXISTING installs keep their stored value and
  * switch via the admin console (PUT /admin/settings) or at integration time.
+ *
+ * generation_model_source is seeded from the legacy NB_MODEL_PRIORITY env (gateway → admin) so an
+ * upgraded deployment that pinned the gateway priority keeps its behaviour; after the first boot the
+ * admin console switch is authoritative and the env is no longer read.
  */
-const SEED_SETTINGS: PlatformSettings = {
-	...DEFAULT_SETTINGS,
-	default_template_key: REACT_FULLSTACK_TEMPLATE_KEY,
-};
+function seedSettingsValues(env: NodeJS.ProcessEnv): PlatformSettings {
+	return {
+		...DEFAULT_SETTINGS,
+		default_template_key: REACT_FULLSTACK_TEMPLATE_KEY,
+		generation_model_source:
+			env.NB_MODEL_PRIORITY?.trim() === "gateway" ? "admin" : DEFAULT_SETTINGS.generation_model_source,
+	};
+}
 
-export async function seedSettings(db: Db): Promise<void> {
+export async function seedSettings(db: Db, env: NodeJS.ProcessEnv = process.env): Promise<void> {
 	const values = SETTINGS_KEYS.map((key: SettingsKey) => ({
 		key,
-		value: SEED_SETTINGS[key],
+		value: seedSettingsValues(env)[key],
 		updatedBy: null,
 		updatedAt: new Date(),
 	}));

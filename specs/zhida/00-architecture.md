@@ -220,7 +220,7 @@ stream.error             {code, message}
 | --- | --- | --- | --- |
 | 供应商/模型/密钥/默认模型 | nb_providers/nb_models | worker 每 turn 开始时物化 models.json/auth.json；/models 接口实时查库 | 下一轮生成即生效 |
 | 模板（系统提示词/脚手架） | nb_templates | 项目创建时快照 template_key；worker 每 turn 重读模板内容 | 下一轮生效 |
-| 注册开关/用户选模型开关/公共 URL | nb_settings | api 每请求读取（带 5s 内存缓存） | ~5s |
+| 注册开关/用户选模型开关/生成模型来源/公共 URL | nb_settings | api 每请求读取（带 5s 内存缓存）；生成模型来源同时被 worker 每轮读取 | ~5s（生成侧下一轮） |
 | 生成并发/用户配额 | nb_settings | api 入队时校验配额；worker 并发=BullMQ concurrency，settings 变更后调用 worker 的 concurrency 更新（Redis pub/sub `nb:settings`） | 即时 |
 | 用户启停/角色 | nb_users | api 每请求校验 status/role | 即时（已发 token 也在下一请求被拒） |
 | 预览空闲超时 | nb_settings | worker 定时扫描 | 分钟级 |

@@ -3,6 +3,7 @@
 // The store talks to the injectable SettingsRepo + a publish surface (no direct db/ioredis).
 import {
 	DEFAULT_SETTINGS,
+	GENERATION_MODEL_SOURCES,
 	type PlatformSettings,
 	SETTINGS_CHANNEL,
 	SETTINGS_KEYS,
@@ -15,6 +16,8 @@ import type { SettingsRepo } from "../repos/types.ts";
 export const SETTINGS_VALUE_SCHEMAS: { [K in SettingsKey]: z.ZodType<PlatformSettings[K]> } = {
 	registration_enabled: z.boolean(),
 	user_model_selection_enabled: z.boolean(),
+	// 生成模型来源：current=当前模式（桌面按人目录参与）、admin=只用管理台配置的模型。
+	generation_model_source: z.enum(GENERATION_MODEL_SOURCES),
 	// 1-16 per ws5-web-admin.md ruling (orchestrator, 2026-09-15).
 	generation_concurrency: z.number().int().min(1).max(16),
 	// 1-32: per-user active-turn cap, admin-configurable. Upper bound kept in the same order of

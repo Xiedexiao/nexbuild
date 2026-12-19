@@ -612,7 +612,12 @@ async function runMine(deps: RsiDeps, runId: string, daysOverride?: number): Pro
 			projectIds: successfulProjectIds,
 			skeletonKey: SKELETON_REACT_NODE_SQLITE,
 		});
-		const selection = await resolveRsiModel(deps.env, db, settings.rsi_eval_model_id);
+		const selection = await resolveRsiModel(
+			deps.env,
+			db,
+			settings.rsi_eval_model_id,
+			settings.generation_model_source,
+		);
 		const prompt = buildProposalPrompt({
 			clusters,
 			allowedKinds: allowedKindsFor(templateKey, sources),
@@ -795,7 +800,12 @@ async function runEvaluate(deps: RsiDeps, runId: string): Promise<void> {
 			baselineOverrides[patch.kind] = patch.baseContent;
 			candidateOverrides[patch.kind] = patch.content;
 		}
-		const selection = await resolveRsiModel(deps.env, db, settings.rsi_eval_model_id);
+		const selection = await resolveRsiModel(
+			deps.env,
+			db,
+			settings.rsi_eval_model_id,
+			settings.generation_model_source,
+		);
 		const evalDeps = await createEvalEngineDeps({ env: deps.env, db, log, selection });
 		const baseline = await runEvalVariant({
 			cases,

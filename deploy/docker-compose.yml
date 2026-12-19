@@ -184,7 +184,9 @@ services:
       # new-api 模型目录自动同步（桌面「拿模型」流程服务端移植）
       NB_NEWAPI_AUTO_SYNC: ${NB_NEWAPI_AUTO_SYNC:-1}
       NB_NEWAPI_BASE_URL: ${NB_NEWAPI_BASE_URL:-}
-      # 模型解析优先级（与 worker 同值）：user=按人可用目录优先、gateway=共享网关优先
+      # 模型解析优先级（与 worker 同值）：user=按人可用目录优先、gateway=共享网关优先。
+      # 生成模型来源由管理台「平台设置 → 生成模型来源」决定；本变量只影响 current 模式下的顺序
+      # 与首次启动的初始值（gateway → generation_model_source=admin）。
       NB_MODEL_PRIORITY: ${NB_MODEL_PRIORITY:-user}
       NB_NEWAPI_PLATFORM_SK: ${NB_NEWAPI_PLATFORM_SK:-}
       NB_NEWAPI_PROVISION_USERNAME: ${NB_NEWAPI_PROVISION_USERNAME:-}
@@ -248,7 +250,8 @@ services:
       WORKSPACES_DIR: /data/workspaces
       RELEASES_DIR: /data/releases
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
-      # 模型解析优先级（与 api 同值）：user=按人可用目录优先、gateway=共享网关优先
+      # 模型解析优先级（与 api 同值）：user=按人可用目录优先、gateway=共享网关优先。
+      # 生成模型来源由管理台设置决定；本变量只影响 current 模式下的顺序与首次启动的初始值。
       NB_MODEL_PRIORITY: ${NB_MODEL_PRIORITY:-user}
       PREVIEW_HOST: ${WORKER_HOST:-worker}
       # Port capacity: left unset by default so the admin console (设置 → 容量与端口) governs the preview

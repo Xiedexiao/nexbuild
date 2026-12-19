@@ -126,6 +126,8 @@ export interface WorkerEnv {
 	 * Model resolution priority (NB_MODEL_PRIORITY): "user" = per-user available catalog
 	 * (desktop:<工号>) first then shared gateway; "gateway" = shared gateway first then per-user.
 	 * Default "user" so a person's own entitled models/keys win over a global gateway default.
+	 * Only consulted under the "current" generation_model_source (admin console setting); the
+	 * admin-only source excludes desktop catalogs regardless of this value.
 	 */
 	modelPriority: "user" | "gateway";
 }

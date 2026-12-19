@@ -5,15 +5,13 @@
 //   worker 每轮物化 models.json 按现有链路解析 → worker 零改动。
 // params.supportsVision 显式落 false（materialize 默认 true，非 vision 必须显式关闭）。
 import { randomUUID } from "node:crypto";
-import { ACCESS_TOKEN_TTL_SECONDS, ROLE_USER } from "@nexbuild/platform-shared";
+import { ACCESS_TOKEN_TTL_SECONDS, DESKTOP_PROVIDER_PREFIX, ROLE_USER } from "@nexbuild/platform-shared";
 import type { FastifyPluginAsync } from "fastify";
 import type { AppDeps } from "../deps.ts";
 import { uuidv7 } from "../lib/ids.ts";
 import { signAccessToken } from "../lib/jwt.ts";
 import { applyProfileToParams, readModelProfiles } from "../lib/model-profile.ts";
 import { hashPassword } from "../lib/password.ts";
-
-export const DESKTOP_PROVIDER_PREFIX = "desktop:";
 
 interface SyncModel {
 	key: string;
