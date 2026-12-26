@@ -6,11 +6,6 @@ import { modelSourceAllowsProvider, type PlatformSettings, type ProviderApi } fr
 import { decryptApiKey } from "@nexbuild/platform-shared/crypto";
 import { type ModelRow, models, type ProviderRow, providers } from "@nexbuild/platform-shared/schema";
 import { and, asc, eq } from "drizzle-orm";
-import {
-	type EvalEngineOutcome,
-	type EvalRuntimeDeps,
-	prepareEvalWorkspace,
-} from "../../../platform-eval/src/runner.ts";
 import { KIND_MODEL_PARAMS_POLICY, KIND_UI_JUDGE_RUBRIC } from "../engine/artifact-store.ts";
 import { type MaterializeProvider, materializeModelParams, renderModelsJson } from "../engine/materialize.ts";
 import { parseModelPolicy, selectParamRule } from "../engine/model-policy.ts";
@@ -18,6 +13,7 @@ import { isAbortedMessage, messageFailure } from "../engine/normalize.ts";
 import { asWireEvent, type EngineHandle, startEngine } from "../engine/rpc-driver.ts";
 import { buildUiJudgeSystemPrompt, buildUiJudgeUserPrompt, parseUiJudgeResponse } from "../engine/ui-judge.ts";
 import { runEvalPreviewSmoke } from "../eval/preview-server.ts";
+import { type EvalEngineOutcome, type EvalRuntimeDeps, prepareEvalWorkspace } from "../eval/runner.ts";
 import type { Db } from "../lib/db.ts";
 import { buildEngineEnv, type WorkerEnv } from "../lib/env.ts";
 import type { Logger } from "../lib/log.ts";

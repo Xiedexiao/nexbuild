@@ -159,7 +159,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in deploy/.env}
       # hostname of the worker that api's /preview/:id/* reverse proxy targets
       WORKER_HOST: ${WORKER_HOST:-worker}
-      # pi RPC CLI bundle built into the images by the pi chain (kept in sync across api/worker)
+      # Workspace CLI used by the API image.
       PI_CLI_PATH: ${PI_CLI_PATH:-/app/packages/coding-agent/dist/bundle/cli.js}
       WORKSPACES_DIR: /data/workspaces
       RELEASES_DIR: /data/releases
@@ -240,8 +240,9 @@ services:
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in deploy/.env}
       # own hostname as advertised in nb_previews.worker_host (api resolves it on the compose network)
       WORKER_HOST: ${WORKER_HOST:-worker}
-      # pi RPC CLI bundle path inside this image
-      PI_CLI_PATH: ${PI_CLI_PATH:-/app/packages/coding-agent/dist/bundle/cli.js}
+      # Published runtime installed from deploy/pi-engine/package-lock.json.
+      # Separate override so an existing API PI_CLI_PATH cannot select the old worker engine.
+      PI_CLI_PATH: ${WORKER_PI_CLI_PATH:-/opt/pi-engine/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js}
       # platform pi extension loaded into every engine session (tool guard + ask_user bridge).
       # NOTE: platform-worker currently auto-resolves ../engine/platform-ext.{js,ts} next to
       # its own module and does not read this var; the value is kept accurate for forward

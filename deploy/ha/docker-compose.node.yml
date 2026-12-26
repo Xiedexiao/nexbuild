@@ -224,7 +224,8 @@ services:
       # are published below.
       WORKER_HOST: ${NB_NODE_ADVERTISE_HOST:?NB_NODE_ADVERTISE_HOST must be this node's address as seen from the control plane (IP or DNS name)}
       PREVIEW_HOST: ${NB_NODE_ADVERTISE_HOST:?NB_NODE_ADVERTISE_HOST must be this node's address as seen from the control plane (IP or DNS name)}
-      PI_CLI_PATH: ${PI_CLI_PATH:-/app/packages/coding-agent/dist/bundle/cli.js}
+      # Worker runtime has its own dependency lock and path override.
+      PI_CLI_PATH: ${WORKER_PI_CLI_PATH:-/opt/pi-engine/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js}
       PLATFORM_EXT_PATH: ${PLATFORM_EXT_PATH:-/app/packages/platform-worker/src/engine/platform-ext.ts}
       WORKSPACES_DIR: /data/workspaces
       RELEASES_DIR: /data/releases

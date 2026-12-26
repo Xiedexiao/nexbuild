@@ -1,0 +1,15 @@
+{
+	"name": "nexbuild-pi-engine",
+	"version": "1.0.0",
+	"private": true,
+	"type": "module",
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"dependencies": {
+		"@earendil-works/pi-coding-agent": "1.11.0"
+	},
+	"overrides": {
+		"protobufjs": "7.6.6"
+	}
+}

@@ -5,9 +5,14 @@
 #
 # Layers up to the pi-chain RUN are byte-identical to Dockerfile.api, so building
 # both images shares the BuildKit cache (npm ci + pi chain run once).
-# The pi chain produces packages/coding-agent/dist/bundle/cli.js (PI_CLI_PATH),
-# which the worker spawns per session via RpcClient; PLATFORM_EXT_PATH points at
-# packages/platform-worker/src/platform-ext.ts (copied into the image as source).
+# The workspace chain builds the worker's RPC SDK. The separately locked published
+# Pi runtime below is spawned per session through PI_CLI_PATH.
+
+FROM node:24-bookworm-slim AS pi-engine
+WORKDIR /opt/pi-engine
+COPY deploy/pi-engine/package.json deploy/pi-engine/package-lock.json ./
+RUN npm ci --ignore-scripts --registry=https://registry.npmmirror.com \
+	&& test "$(node node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js --version)" = "1.11.0"
 
 FROM node:24-bookworm-slim
 WORKDIR /app
@@ -63,6 +68,10 @@ RUN npx playwright install --with-deps chromium \
 	&& rm -rf /var/lib/apt/lists/*
 
 RUN npm run build --workspace @nexbuild/platform-worker
+
+# Keep the engine dependency tree independent of the local workspace SDK versions.
+COPY --from=pi-engine /opt/pi-engine /opt/pi-engine
+ENV PI_CLI_PATH=/opt/pi-engine/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js
 
 # Pi community extensions preinstalled for the engine sandbox (pinned exact versions; treat as
 # reviewed external deps). Installed into ONE tree so a single npm layer carries all five and the

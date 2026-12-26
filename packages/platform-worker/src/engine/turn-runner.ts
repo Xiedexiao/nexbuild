@@ -444,6 +444,7 @@ export async function runGenerationTurn(deps: TurnRunDeps, job: GenerationJob): 
 	// ---- runner state ----
 	const localStartedAt = Date.now();
 	let finalized = false;
+	let completed = false;
 	let cancelled = false;
 	let settled = false;
 	let sawAborted = false;
@@ -882,7 +883,9 @@ export async function runGenerationTurn(deps: TurnRunDeps, job: GenerationJob): 
 			// answered and flushed. Never let the poll loop hang on it regardless.
 			await Promise.race([
 				engine?.client.abort(),
-				new Promise<void>((resolve) => setTimeout(resolve, ABORT_WAIT_MS)),
+				new Promise<void>((resolve) => {
+					timers.push(setTimeout(resolve, ABORT_WAIT_MS));
+				}),
 			]);
 		} catch {
 			// engine may already be gone; exit path finalizes
@@ -1152,6 +1155,7 @@ export async function runGenerationTurn(deps: TurnRunDeps, job: GenerationJob): 
 			.update(turns)
 			.set({ state: "completed", finishedAt, usage: usagePayload() })
 			.where(eq(turns.id, turnId));
+		completed = true;
 		await deps.db
 			.update(conversations)
 			.set({ status: "idle", currentTurnId: null })
@@ -1849,7 +1853,12 @@ export async function runGenerationTurn(deps: TurnRunDeps, job: GenerationJob): 
 			// model is told via platform rules to wait-retry builds while the .nb-deps-pending
 			// marker exists instead of npm-installing itself (the tool guard also blocks it).
 			// Finalize awaits the handle before releasing the workspace lock; cancel kills it.
-			preinstallHandle = startPreinstallSkeletonDependencies(ws, templateSkeletonKey, () => cancelled, projectId);
+			preinstallHandle = startPreinstallSkeletonDependencies(
+				ws,
+				templateSkeletonKey,
+				() => cancelled || deps.registry.state.shuttingDown,
+				projectId,
+			);
 			// No wait-implying progress message here: the preinstall is a symlink placement that
 			// completes in about a second, and a "preinstalling, retry later" note only taught the
 			// model to sleep-and-retry. The factual outcome is emitted when the handle resolves.
@@ -2044,7 +2053,9 @@ ${fileRows.map((row) => `【附件文档：${row.fileName}】\n${row.textContent
 			await Promise.race([
 				settledPromise,
 				exitPromise.then(() => undefined),
-				new Promise<void>((r) => setTimeout(r, 12_000)),
+				new Promise<void>((r) => {
+					timers.push(setTimeout(r, 12_000));
+				}),
 			]);
 		}
 		emitFlushes(aggregator.flushAll());
@@ -2271,12 +2282,25 @@ ${fileRows.map((row) => `【附件文档：${row.fileName}】\n${row.textContent
 			await finalizeFailed(text);
 		}
 	} finally {
+		for (const timer of timers) clearInterval(timer);
+		unsubscribeEvents?.();
+		for (const pending of pendingInteractions.values()) pending.wait.cancel();
+		unregisterEngine?.();
+		// Failed, cancelled and interrupted turns must stop both producers before waiting for
+		// dependency work. A pending install must never keep the pi process alive after failure.
+		if (!completed || cancelled || deps.registry.state.shuttingDown) preinstallHandle?.kill();
+		if (engine !== undefined) {
+			try {
+				await engine.stop();
+			} catch {
+				// best effort
+			}
+		}
 		// Settle the background dependency preinstall before snapshotting / releasing the workspace
-		// lock so no later turn races a still-copying tree; a cancelled turn kills it first.
+		// lock so no later turn races a still-copying tree. Successful turns preserve the install.
 		if (preinstallHandle !== null) {
 			const handle = preinstallHandle;
 			preinstallHandle = null;
-			if (cancelled) handle.kill();
 			// A rejection here is swallowed by design (a dead preinstall only costs the engine's own
 			// install fallback), but the diagnostics must not disappear with it.
 			const preinstall = await handle.done.catch((error: unknown) => {
@@ -2298,17 +2322,6 @@ ${fileRows.map((row) => `【附件文档：${row.fileName}】\n${row.textContent
 							? `依赖预装未完成（${preinstall.failed.map((f) => f.dir).join("、")}），生成中可自行安装`
 							: `依赖就绪（${[...preinstall.copied, ...preinstall.installed].join("、") || "无需安装"}，${Math.round(preinstall.durationMs / 1000)}s）`,
 				});
-			}
-		}
-		for (const timer of timers) clearInterval(timer);
-		unsubscribeEvents?.();
-		for (const pending of pendingInteractions.values()) pending.wait.cancel();
-		unregisterEngine?.();
-		if (engine !== undefined) {
-			try {
-				await engine.stop();
-			} catch {
-				// best effort
 			}
 		}
 		// Rescue guidance that arrived after the engine stopped (between the last poll and now, or

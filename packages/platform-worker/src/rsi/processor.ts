@@ -29,12 +29,6 @@ import {
 import type { Queue } from "bullmq";
 import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
 import {
-	compareVariantResults,
-	type EvalCase,
-	runEvalVariant,
-	SEED_EVAL_CASES,
-} from "../../../platform-eval/src/index.ts";
-import {
 	FRONTEND_SKILL_NAMES,
 	KIND_FIX_PLAYBOOK,
 	KIND_FRONTEND_SKILL_PREFIX,
@@ -71,6 +65,10 @@ import {
 import { loadTemplateForKey, packageRootDir } from "../engine/scaffold.ts";
 import { DEFAULT_UI_JUDGE_RUBRIC, DEFAULT_VISUAL_POLISH_PROMPT } from "../engine/ui-judge.ts";
 import { parseVerifierRule } from "../engine/verifier.ts";
+import { compareVariantResults } from "../eval/compare.ts";
+import { runEvalVariant } from "../eval/runner.ts";
+import { SEED_EVAL_CASES } from "../eval/seed-cases.ts";
+import type { EvalCase } from "../eval/types.ts";
 import type { Db } from "../lib/db.ts";
 import type { WorkerEnv } from "../lib/env.ts";
 import type { Logger } from "../lib/log.ts";

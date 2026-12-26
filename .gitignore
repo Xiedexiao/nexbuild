@@ -55,4 +55,8 @@ packages/coding-agent/test/
 deploy/node.tar.gz
 packages/platform-worker/test/*
 !packages/platform-worker/test/frontend-skills.test.ts
+!packages/platform-worker/test/rpc-driver.test.ts
+!packages/platform-worker/test/turn-cleanup.test.ts
+!packages/platform-worker/test/helpers/
+!packages/platform-worker/test/helpers/fakes.ts
 packages/platform-server/test/

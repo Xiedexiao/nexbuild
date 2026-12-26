@@ -14,8 +14,8 @@ import {
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { extname, join, resolve, sep } from "node:path";
-import type { EvalApiCheck } from "../../../platform-eval/src/types.ts";
 import { runPreviewSmoke, type SmokeResult } from "../preview/smoke.ts";
+import type { EvalApiCheck } from "./types.ts";
 
 const BACKEND_READY_TIMEOUT_MS = 20_000;
 const BACKEND_POLL_MS = 200;

@@ -46,7 +46,7 @@ networks: nexbuild_internal 172.31.240.0/24（internal:true，控制面）
 - `deploy/data/**` 已加入 `.dockerignore`（同时 `.gitignore` 里锚定的 `/deploy/data/` 规则已覆盖它：`git check-ignore -v deploy/data` 命中。**规则必须锚定**——曾经写成裸 `data/`，而 gitignore 的无前导 `/` 模式在任意层级匹配，结果把源码目录 `packages/platform-deployer/src/data/` 一起吞了，四个模块从未入库，fresh clone 构建 deployer 必失败）：pgdata 属主是容器内的 postgres uid，构建上下文一旦包含它，所有仓库根上下文镜像（api/worker/web/deployer）都会在 `load build context` 阶段报 `error from sender: permission denied`。
 
 - api 与 worker 共享 `deploy/data/workspaces`、`deploy/data/releases`（宿主绑定目录，无命名卷）；**宿主只暴露 web `:3100` 一个端口**（web 页面、/api、/preview、/apps 全部经它访问）。postgres/redis/api（:8080）/deployer（:8090）都只在容器网络内部可达；本机调试 DB 时可临时恢复 compose 里注释掉的回环调试口（`127.0.0.1:5433` / `127.0.0.1:6380`，见 §9）。
-- api/worker 镜像为单阶段布局：整仓在 `/app`，`PI_CLI_PATH=/app/packages/coding-agent/dist/bundle/cli.js`，`USER node`(uid 1000) 非 root；deployer 镜像为两阶段（只编译 shared+deployer，不带 pi 链），运行阶段仅 `/app/node_modules` + 两个包 + 基础运行时镜像源码。
+- api 镜像继续使用 `/app/packages/coding-agent/dist/bundle/cli.js`。worker 镜像另从 `deploy/pi-engine/package-lock.json` 安装 Pi 1.11.0 到 `/opt/pi-engine`，由 `WORKER_PI_CLI_PATH` 选择；两者均以 `USER node`（uid 1000）运行。deployer 镜像为两阶段（只编译 shared+deployer，不带 pi 链），运行阶段仅 `/app/node_modules` + 两个包 + 基础运行时镜像源码。
 - 资源限制：api 1cpu/1g，worker 4cpu/4g，deployer 1cpu/1g；所有服务 json-file 日志 20m×3。
 
 ## 1. 网络规划表（固定网段，不再依赖默认 bridge）
@@ -328,7 +328,7 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml --profile moc
 | `../scripts/dev-platform.sh` | 本机开发一键：infra + api/worker/web 宿主进程（推荐） |
 | `../scripts/dev-up.sh` / `dev-infra-down.sh` | 本机开发最小替代：仅起停 infra compose |
 
-镜像构建要点（api/worker 前缀层逐字节一致，共享 BuildKit 缓存）：`COPY . .`（--chown node）→ `npm ci --ignore-scripts` → 删除 gitignored 的 `packages/ai/src/providers/data`（避免 overlayfs 跨层目录 rename 报 EXDEV；数据由构建时联网重新生成）→ `npm run build`（pi 链，**需要出站 HTTPS** 重新生成模型目录，产出 `packages/coding-agent/dist/bundle/cli.js`）→ platform 包构建（shared→server / shared→worker / shared+web vite）。api/worker 基于 node:24-bookworm-slim 单阶段整仓 `/app`（worker 额外 apt 装 git/ripgrep/procps）；web 运行阶段为 nginx:alpine。全部 `USER node` 非 root。**v1 已知限制**（架构负责人批准）：worker 用 slim 基础镜像，不含 python3/make/g++——默认模板生成纯 JS 的 Vite/React 应用不受影响，但需要 node-gyp 原生编译的依赖会在 worker 内安装失败；届时再评估换 node:24-bookworm。
+镜像构建要点：api 与 worker 都构建本地 workspace 以提供服务端和 worker RPC 客户端。worker 另通过 `deploy/pi-engine/package-lock.json` 安装已发布 Pi CLI，并在镜像构建时确认版本为 1.11.0。生成运行时由 `WORKER_PI_CLI_PATH` 指向 `/opt/pi-engine/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js`。api 的 `PI_CLI_PATH` 仍指向 workspace CLI。worker 基于 node:24-bookworm-slim，并额外安装 git/ripgrep/procps；api 与 worker 均以非 root 用户运行。**v1 已知限制**（架构负责人批准）：worker 用 slim 基础镜像，不含 python3/make/g++——默认模板生成纯 JS 的 Vite/React 应用不受影响，但需要 node-gyp 原生编译的依赖会在 worker 内安装失败；届时再评估换 node:24-bookworm。
 
 ## 13. 经外部反向代理部署
 

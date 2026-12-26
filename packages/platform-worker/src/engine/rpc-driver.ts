@@ -87,7 +87,32 @@ export async function startEngine(options: EngineSpawnOptions): Promise<EngineHa
 		args,
 		env: options.env,
 	});
-	await client.start();
+	try {
+		await client.start();
+		// start() only waits 100 ms, so extension initialization can outlast the first RPC request.
+		// Retry the read-only readiness probe for up to four 30-second request timeouts.
+		for (let attempt = 0; attempt < 4; attempt++) {
+			try {
+				await client.getState();
+				break;
+			} catch (error) {
+				if (
+					!(error instanceof Error) ||
+					!error.message.startsWith("Timeout waiting for response to get_state. Stderr: ") ||
+					attempt === 3
+				) {
+					throw error;
+				}
+			}
+		}
+	} catch (error) {
+		try {
+			await client.stop();
+		} catch {
+			// Preserve the startup error if cleanup also fails.
+		}
+		throw error;
+	}
 	const bridge = internals(client);
 	return {
 		client,
